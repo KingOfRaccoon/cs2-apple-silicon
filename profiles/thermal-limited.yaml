@@ -10,6 +10,10 @@ env:
   WINEESYNC: 0
   WINEDEBUG: "-all"
   MTL_HUD_ENABLED: 0
+  DXMT_CONFIG: "dxgi.forceSDR=true"
+  DXMT_LOG_LEVEL: "none"
+  DXMT_SHADER_CACHE: 1
+  DXMT_SHADER_CACHE_PATH: "$HOME/.cs2kit/shader-cache"
 
 game:
   launch_options:
@@ -22,12 +26,16 @@ display:
   height: 900
   hidpi: false
   fullscreen: 0
+  coop_fullscreen: 1
+  refresh_hz: 60
   aspect: "16:9"
 
 cvars:
-  m_rawinput: 1
   fps_max: 120
-  mat_queue_mode: -1
+  fps_max_ui: 60
+  rate: 786432
+  engine_no_focus_sleep: 50
+  snd_mix_async: 1
 
 provenance:
   sustained_fps: "T-017 two-hour soak, minute 5 vs minute 90"

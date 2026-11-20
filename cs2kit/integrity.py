@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -52,11 +53,16 @@ def guarded_root(install_dir: Optional[Path] = None) -> Optional[Path]:
 def scan(root: Path) -> Dict[str, str]:
     """SHA-256 every guarded binary under `root`, keyed by POSIX relative path."""
     root = Path(root)
-    out: Dict[str, str] = {}
-    for path in sorted(root.rglob("*")):
-        if path.is_file() and path.suffix.lower() in GUARDED_SUFFIXES:
-            out[path.relative_to(root).as_posix()] = hash_file(path)
-    return out
+    paths = sorted(
+        path for path in root.rglob("*")
+        if path.is_file() and path.suffix.lower() in GUARDED_SUFFIXES
+    )
+    if not paths:
+        return {}
+    rel_paths = [path.relative_to(root).as_posix() for path in paths]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        digests = list(pool.map(hash_file, paths))
+    return dict(zip(rel_paths, digests))
 
 
 def baseline_path(buildid: Optional[str]) -> Path:

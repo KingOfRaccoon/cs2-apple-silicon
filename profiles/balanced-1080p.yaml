@@ -10,7 +10,10 @@ env:
   WINEESYNC: 0
   WINEDEBUG: "-all"
   MTL_HUD_ENABLED: 0
-  DXMT_SHADER_CACHE: "$HOME/.cs2kit/shader-cache"
+  DXMT_CONFIG: "dxgi.forceSDR=true;d3d11.preferredMaxFrameRate=0"
+  DXMT_LOG_LEVEL: "none"
+  DXMT_SHADER_CACHE: 1
+  DXMT_SHADER_CACHE_PATH: "$HOME/.cs2kit/shader-cache"
 
 game:
   launch_options:
@@ -23,12 +26,26 @@ display:
   height: 1080
   hidpi: false
   fullscreen: 0
+  coop_fullscreen: 1
+  refresh_hz: 120
   aspect: "16:9"
 
 cvars:
-  m_rawinput: 1
   fps_max: 0
+  fps_max_ui: 120
+  rate: 786432
   cl_interp_ratio: 1
+  cl_cq_min_queue: -1
+  engine_no_focus_sleep: 0
+  r_low_latency: 0
+  engine_low_latency_sleep_after_client_tick: 0
+  r_show_build_info: 0
+  snd_mixahead: "0.025"
+  snd_mix_async: 1
+  snd_spatialize_lerp: 0
+  cl_predict_body_shot_fx: 0
+  cl_predict_head_shot_fx: 0
+  cl_predict_kill_ragdolls: 0
 
 provenance:
   fps: "T-011 baseline, expected 100-125 avg on Ancient for M2 Pro/32 GB"

@@ -48,10 +48,10 @@ def test_env_keys_are_ascii_shell_identifiers(sandbox, key):
 def test_shader_cache_home_is_expanded_before_shell_quoting(sandbox, monkeypatch):
     monkeypatch.setenv("HOME", str(sandbox.root / "home with space"))
     rec = recipe.resolve("balanced-1080p")
-    proc = subprocess.run(["bash", "-c", config.render_env_script(rec) + '\nprintf "%s" "$DXMT_SHADER_CACHE"'],
+    proc = subprocess.run(["bash", "-c", config.render_env_script(rec) + '\nprintf "%s" "$DXMT_SHADER_CACHE_PATH"'],
                           capture_output=True, text=True, timeout=10)
     assert proc.returncode == 0
-    assert proc.stdout == os.path.expandvars(rec.env["DXMT_SHADER_CACHE"])
+    assert proc.stdout == os.path.expandvars(rec.env["DXMT_SHADER_CACHE_PATH"])
 
 
 def test_launcher_shell_and_plist_round_trip_hostile_values(sandbox, monkeypatch):
@@ -215,7 +215,7 @@ def test_steam_start_uses_an_argument_array_and_no_shell(sandbox, monkeypatch):
     calls = []
     monkeypatch.setattr(play.subprocess, "Popen", lambda cmd, **kw: calls.append((cmd, kw)))
     play._start_steam(sandbox.prefix, client)
-    assert calls[0][0] == [str(sandbox.root / "wine/bin/wine"), str(client), "-no-cef-sandbox"]
+    assert calls[0][0] == [str(sandbox.root / "wine/bin/wine"), str(client), *play.STEAM_BG_FLAGS]
     assert calls[0][1]["cwd"] == str(client.parent)
     assert not calls[0][1].get("shell")
 

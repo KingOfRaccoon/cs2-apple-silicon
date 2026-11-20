@@ -88,8 +88,8 @@ def test_the_docs_mention_every_shipped_command():
     assert not missing, f"shipped but undocumented commands: {missing}"
 
 
-@pytest.mark.parametrize("profile", ["balanced-1080p", "competitive-lowest-latency",
-                                     "thermal-limited"])
+@pytest.mark.parametrize("profile", ["balanced-1080p", "ultimate-1080p", "ultimate-metalfx",
+                                     "competitive-lowest-latency", "thermal-limited"])
 def test_shipped_profiles_are_named_in_the_docs(profile):
     text = "\n".join(p.read_text() for p in markdown_files())
     assert profile in text, f"{profile} ships but is never documented (T-027)"

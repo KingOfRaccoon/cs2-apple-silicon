@@ -34,7 +34,8 @@ def test_shipped_bottle_recipe_is_valid(sandbox):
     assert rec.dxmt_build == "builtin" and rec.dll_overrides == {}
 
 
-@pytest.mark.parametrize("name", ["balanced-1080p", "competitive-lowest-latency", "thermal-limited"])
+@pytest.mark.parametrize("name", ["balanced-1080p", "ultimate-1080p", "ultimate-metalfx",
+                                  "competitive-lowest-latency", "thermal-limited"])
 def test_shipped_profiles_are_valid_and_carry_provenance(sandbox, name):
     rec = recipe_mod.resolve(name)
     assert rec.validate() == [], rec.validate()
@@ -96,3 +97,29 @@ def test_resolve_unknown_profile_lists_alternatives(sandbox):
     with pytest.raises(recipe_mod.RecipeError) as exc:
         recipe_mod.resolve("nope")
     assert "balanced-1080p" in str(exc.value)
+
+
+def test_dxmt_shader_cache_rejects_directory_path():
+    bad = GOOD + '\nenv:\n  WINEMSYNC: 1\n  DXMT_SHADER_CACHE: "/tmp/dxmt-cache"\n'
+    rec = recipe_mod.loads(bad)
+    problems = rec.validate()
+    assert any("DXMT_SHADER_CACHE_PATH" in p for p in problems)
+
+
+def test_dxmt_metalfx_spatial_swapchain_must_be_binary():
+    bad = GOOD + '\nenv:\n  WINEMSYNC: 1\n  DXMT_METALFX_SPATIAL_SWAPCHAIN: 2\n'
+    problems = recipe_mod.loads(bad).validate()
+    assert any("DXMT_METALFX_SPATIAL_SWAPCHAIN" in p for p in problems)
+
+
+def test_winedlloverrides_rejects_gameoverlayrenderer():
+    bad = GOOD + '\nenv:\n  WINEMSYNC: 1\n  WINEDLLOVERRIDES: "winegstreamer=;gameoverlayrenderer64="\n'
+    problems = recipe_mod.loads(bad).validate()
+    assert any("gameoverlayrenderer" in p for p in problems)
+
+
+@pytest.mark.parametrize("name", ["balanced-1080p", "ultimate-1080p", "ultimate-metalfx",
+                                  "competitive-lowest-latency", "thermal-limited"])
+def test_shipped_profiles_preserve_steam_overlay_and_vac_signatures(sandbox, name):
+    rec = recipe_mod.resolve(name)
+    assert "gameoverlayrenderer" not in (rec.env.get("WINEDLLOVERRIDES") or "").lower()

@@ -32,8 +32,13 @@ def test_shutdown_uses_only_the_selected_prefix(monkeypatch, sandbox, force, fla
     monkeypatch.setattr(stop_mod, "run", fake_run)
     result = stop_mod.stop(selected, force=force, log=lambda m: None)
     assert result["ok"] and result["wineserver_killed"]
-    assert calls == [([str(server), flag], {"WINEPREFIX": str(selected.resolve())}),
-                     ([str(server), "-w"], {"WINEPREFIX": str(selected.resolve())})]
+    expected_env = {
+        "WINEPREFIX": str(selected.resolve()),
+        "DYLD_FALLBACK_LIBRARY_PATH": str(server.parent.parent / "lib"),
+        "CX_ROOT": str(server.parent.parent),
+    }
+    assert calls == [([str(server), flag], expected_env),
+                     ([str(server), "-w"], expected_env)]
     assert not any(cmd[0] in ("pgrep", "ps", "kill") for cmd, _ in calls)
 
 

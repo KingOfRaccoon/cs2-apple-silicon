@@ -53,6 +53,7 @@ take the CLI down - which matters when the CLI is what you are using to diagnose
 | Command | Task | Purpose |
 |---|---|---|
 | [`doctor`](#cs2kit-doctor) | T-024 | Grade the machine, the toolchain, the bottle and the game |
+| [`engine`](#cs2kit-engine) | T-004 | List, install and switch Wine engines cleanly |
 | [`env`](#cs2kit-env) | T-005 | Print or freeze the environment snapshot |
 | [`bottle`](#cs2kit-bottle) | T-006 / T-025 | Create, diff and repair the Wine prefix from the recipe |
 | [`config`](#cs2kit-config) | T-027 | List, show, apply and diff situational profiles |
@@ -111,6 +112,8 @@ libraries and Steam userdata unless you explicitly choose to remove them.
 profiles/
   bottle-recipe.yaml           kind: bottle   - the source of truth for the prefix (T-025)
   balanced-1080p.yaml          kind: profile  - the default situational profile (T-027)
+  ultimate-1080p.yaml
+  ultimate-metalfx.yaml
   competitive-lowest-latency.yaml
   thermal-limited.yaml
 docs/compatibility-matrix.md   cs2kit watch drill appends a row here
@@ -247,8 +250,8 @@ cs2kit config apply <profile> [--no-cfg] [--video] [--video-path FILE] [--dry-ru
 cs2kit config diff  [profile] [--json]
 ```
 
-Bare `cs2kit config` runs `list`. Three profiles ship - `balanced-1080p`, `competitive-lowest-latency`,
-`thermal-limited` - and deliberately not one per chip: the variance that matters is
+Bare `cs2kit config` runs `list`. Five profiles ship - `balanced-1080p`, `ultimate-1080p`, `ultimate-metalfx`,
+`competitive-lowest-latency`, `thermal-limited` - and deliberately not one per chip: the variance that matters is
 backend x chassis x resolution x macOS build (T-027).
 
 `apply` writes **only** what CS2Kit is entitled to write:
@@ -337,6 +340,20 @@ after a game update can refresh the baseline; a preview leaves the previous base
 without `--force`. `--json` formats output but does not itself provide the no-start guarantee;
 combine it with `--print-only` when inspecting a plan.
 
+## `cs2kit engine`
+
+```
+cs2kit engine list    [--json]
+cs2kit engine install [name] [--dest DIR] [--source DIR] [--json]
+cs2kit engine use     <name> [--prefix P] [--dxmt DIR] [--no-app] [--json]
+```
+
+Lists known downloadable and local-FOSS Wine builds, downloads or stages a selected engine under `~/.cs2kit/engines/`,
+and switches an existing bottle cleanly with `use` (stopping the bottle, staging builtin DXMT, rebinding `.cs2kit/state.json`,
+updating the active environment script, and rebuilding `CS2Kit.app`).
+
+**Exit:** `0`; `1` when a download, checksum verification, or switch fails.
+
 ## `cs2kit stop`
 
 ```
@@ -360,8 +377,8 @@ unverified bytes. Wine, wrapper and DXMT archives are also checksum-pinned. HTTP
 
 Profile `name` fields must begin with an ASCII letter or digit and contain only ASCII letters,
 digits, `_`, `.` or `-`; the YAML file itself may still live at a path containing spaces. Environment
-keys are limited to `WINEMSYNC`, `WINEESYNC`, `WINEDEBUG`, `WINEDLLOVERRIDES`, `MTL_HUD_ENABLED` and
-`DXMT_*`. Additions require a deliberate validation/test update. Loader, shell and Python environment
+keys are limited to `WINEMSYNC`, `WINEESYNC`, `WINEDEBUG`, `WINEDLLOVERRIDES`, `MTL_HUD_ENABLED`,
+`ROSETTA_ADVERTISE_AVX`, and `DXMT_*`. Additions require a deliberate validation/test update. Loader, shell and Python environment
 injection through a profile is rejected. Shell values are quoted after expanding environment references.
 
 ## `cs2kit bench`

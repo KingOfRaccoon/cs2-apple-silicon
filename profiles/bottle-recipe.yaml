@@ -41,6 +41,17 @@ wine:
       # back Wine's original d3d11/dxgi as *native* DLLs in system32 (cs2kit now
       # keeps them: cs2kit bottle restore-wine). Whether Wine will load its own
       # builtin PE as native is UNTESTED - do not write the override until it is.
+    steam.exe:
+      # Prevent Steam's steamui_audio from probing macOS virtual/capture CoreAudio
+      # HAL plugins (Background Music / AirBeamTV / mic), which can deadlock
+      # CSteamEngine::BMainLoop in AudioDeviceCreateIOProcID, and save Steam audio threads.
+      dll_overrides:
+        winecoreaudio.drv: ""
+    steamwebhelper.exe:
+      # Allow Chromium CEF audio.mojom.AudioService to access CoreAudio for
+      # Steam Voice capture/playback while 32-bit steam.exe keeps "" above.
+      dll_overrides:
+        winecoreaudio.drv: "builtin"
 
 dxmt:
   # MEASURED 2026-08-24: v0.80 loads and initialises Metal under stock Wine 11.15
@@ -64,12 +75,12 @@ env:
   WINEESYNC: 0        # mutually exclusive with MSync; A/B'd in T-012
   WINEDEBUG: "-all"   # debug channels cost frames
   MTL_HUD_ENABLED: 0  # set to 1 only while benchmarking (T-011)
-  # T-013: without this DXMT logs "Failed to set Metal cache path, fallback to
-  # system default" on every launch. Pointing it at a writable directory silences
-  # that. MEASURED: the warning goes away. UNKNOWN: no files appeared in the
-  # directory after two minutes of play, so whether it actually persists shaders
-  # is not proven - do not claim a stutter fix on the strength of it.
-  DXMT_SHADER_CACHE: "$HOME/.cs2kit/shader-cache"
+  DXMT_CONFIG: "dxgi.forceSDR=true"   # force SDR swapchain (avoid EDR tonemap overhead)
+  DXMT_LOG_LEVEL: "none"             # silence logger mutex overhead and helper noise
+  # DXMT v0.80 ShaderCache checks DXMT_SHADER_CACHE=="0" as a disable toggle and reads
+  # DXMT_SHADER_CACHE_PATH for the cache directory (verified in d3d11.dll disassembly).
+  DXMT_SHADER_CACHE: 1
+  DXMT_SHADER_CACHE_PATH: "$HOME/.cs2kit/shader-cache"
 
 game:
   appid: 730
@@ -84,7 +95,9 @@ display:
   width: 1920
   height: 1080
   hidpi: false        # native 3024x1964 costs roughly 4x (T-009 step 4)
-  fullscreen: 0       # CS2Video.txt workaround for the black-screen failure mode
+  fullscreen: 0       # CS2Video.txt / cs2_video.txt borderless window
+  coop_fullscreen: 1  # borderless fullscreen coop mode (Source 2 Version 17)
+  refresh_hz: 120     # ProMotion 120 Hz cap
 
 steam:
   overlay: false      # costs FPS; revisited in T-016

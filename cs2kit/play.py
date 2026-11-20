@@ -15,8 +15,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from cs2kit import bottle, integrity, probe, recipe as recipe_mod
-from cs2kit.util import (EXIT_INTEGRITY, EXIT_NOT_READY, EXIT_OK, FAIL, WARN, emit_error, run,
+from cs2kit.util import (EXIT_INTEGRITY, EXIT_NOT_READY, EXIT_OK, FAIL, PASS, WARN, emit_error, run,
                          which, wineprefix)
+
+STEAM_BG_FLAGS = [
+    "-no-cef-sandbox",
+    "-cef-disable-gpu",
+]
+STEAM_POST_LOGIN_SETTLE = 2.0
 
 
 def steam_client(prefix: Path) -> Optional[Path]:
@@ -50,8 +56,8 @@ def game_running() -> bool:
     return False
 
 
-def steam_ready(prefix: Path, timeout: float = 90.0) -> bool:
-    """Wait until the client has finished logging in.
+def steam_ready(prefix: Path, timeout: float = 90.0, min_offset: int = 0) -> bool:
+    """Wait until the client has finished logging in after `min_offset` bytes.
 
     `-applaunch` sent too early is silently dropped, and sent while Steam still
     believes a previous session is alive it logs `WaitingPrevProcess` and does
@@ -62,12 +68,30 @@ def steam_ready(prefix: Path, timeout: float = 90.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            if "Logged On" in log.read_text(errors="ignore")[-4000:]:
+            size = log.stat().st_size
+            offset = min_offset if size >= min_offset else 0
+            with open(log, "rb") as handle:
+                handle.seek(offset)
+                chunk = handle.read().decode("utf-8", errors="ignore")
+            if "Logged On" in chunk[-8192:]:
                 return True
         except OSError:
             pass
         time.sleep(3)
     return False
+
+
+def _connection_logged_in(log: Path) -> bool:
+    """Return True when the tail of connection_log.txt ends in an active login."""
+    try:
+        with open(log, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 8192))
+            chunk = handle.read().decode("utf-8", errors="ignore")
+    except OSError:
+        return False
+    return chunk.rfind("Logged On") > chunk.rfind("Logged Off")
 
 
 def steam_running() -> bool:
@@ -105,15 +129,16 @@ def build(prefix: Optional[Path] = None, profile: Optional[str] = None,
           extra: Optional[List[str]] = None) -> Dict[str, Any]:
     """Resolve everything needed to start the game, now, from disk."""
     prefix = Path(prefix or wineprefix())
-    wine_root = bottle.wine_root()
+    try:
+        wine_root = bottle.wine_root(prefix=prefix)
+    except TypeError:
+        wine_root = bottle.wine_root()
     rec = (recipe_mod.resolve(profile) if profile else recipe_mod.load_default()).require_valid()
     env = {"WINEPREFIX": str(prefix), "WINEDEBUG": "-all", "WINEMSYNC": "1"}
     if rec:
         env.update({k: os.path.expandvars(str(v)) for k, v in rec.env.items()})
     if wine_root:
-        env["PATH"] = f"{Path(wine_root) / 'bin'}:{os.environ.get('PATH', '')}"
-        env["DYLD_FALLBACK_LIBRARY_PATH"] = str(Path(wine_root) / "lib")
-        env["CX_ROOT"] = str(wine_root)
+        env.update(bottle.wine_runtime_env(Path(wine_root), os.environ.get("PATH", "")))
     options = list((rec.launch_options if rec else []) or ["-novid", "-nojoy", "-console"])
     options += list(extra or [])
     bad = sorted(set(options) & recipe_mod.FORBIDDEN_LAUNCH_OPTIONS)
@@ -133,7 +158,7 @@ def notify(message: str) -> None:
                    capture_output=True, timeout=300)
 
 
-def daemonize(log: Optional[Path] = None) -> None:
+def daemonize(log: Optional[Path] = None, debug_log: bool = False) -> None:
     """Detach from the caller so the work survives it.
 
     AppleScript's `do shell script` reaps whatever it started, even with
@@ -145,14 +170,25 @@ def daemonize(log: Optional[Path] = None) -> None:
     os.setsid()
     if os.fork() > 0:
         os._exit(0)
-    handle = open(log or (Path.home() / "CS2" / "cs2kit-app.log"), "a")
-    os.dup2(handle.fileno(), 1)
-    os.dup2(handle.fileno(), 2)
+    if log is not None:
+        handle = open(log, "a")
+    elif debug_log or os.environ.get("CS2KIT_DEBUG_LOG") == "1":
+        target = Path.home() / "CS2" / "cs2kit-app.log"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(target, "a")
+    else:
+        handle = open(os.devnull, "a")
+    fd = handle.fileno()
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    if fd > 2:
+        handle.close()
 
 
 def cmd_play(args) -> int:
+    debug_log = bool(getattr(args, "debug_log", False) or os.environ.get("CS2KIT_DEBUG_LOG") == "1")
     if getattr(args, "detach", False) and not args.print_only:
-        daemonize()
+        daemonize(debug_log=debug_log)
     prefix = Path(args.prefix) if args.prefix else wineprefix()
 
     verdict = integrity.verify()
@@ -165,7 +201,13 @@ def cmd_play(args) -> int:
             new = integrity.create_baseline()
             print(f"cs2kit: CS2 updated {verdict.baseline_buildid} -> {verdict.buildid}; "
                   f"re-baselined {new.count} files")
-            verdict = integrity.verify()
+            verdict = integrity.Verdict(
+                status=PASS,
+                checked=new.count,
+                buildid=verdict.buildid,
+                baseline_buildid=new.buildid,
+                message=f"re-baselined {new.count} files for build {verdict.buildid}",
+            )
         except integrity.IntegrityError as exc:
             print(f"cs2kit: could not re-baseline: {exc}")
     if verdict.status == FAIL and not args.force:
@@ -190,18 +232,45 @@ def cmd_play(args) -> int:
             notify(problem)
         return emit_error("play", problem, EXIT_NOT_READY, args.json)
 
+    if not args.print_only and getattr(args, "gui", False) and getattr(args, "direct", False):
+        return emit_error(
+            "play",
+            "--direct cannot be used with --gui (direct cs2.exe launch bypasses Steam and triggers VAC session errors)",
+            EXIT_NOT_READY,
+            args.json,
+        )
     try:
         plan = build(prefix, args.profile, args.extra)
     except recipe_mod.RecipeError as exc:
         return emit_error("play", str(exc), EXIT_NOT_READY, args.json)
+    if not args.print_only and not args.steam_only and game_running():
+        return emit_error(
+            "play",
+            "cs2.exe is already running; close it before starting a new session",
+            EXIT_NOT_READY,
+            args.json,
+        )
+    if not args.print_only:
+        ensure_governor()
+        cache = plan["env"].get("DXMT_SHADER_CACHE_PATH")
+        if cache:
+            Path(cache).mkdir(parents=True, exist_ok=True)
     client = steam_client(prefix)
+    conn_log = prefix / "drive_c" / "Program Files (x86)" / "Steam" / "logs" / "connection_log.txt"
+    try:
+        conn_offset = conn_log.stat().st_size if conn_log.is_file() else 0
+    except OSError:
+        conn_offset = 0
+    started_cold = False
     if not args.print_only and client and not steam_running():
         # --print-only promises "print the plan, start nothing" (docs/cli-reference.md),
         # measured 2026-09-16: it used to start a whole Steam client before printing.
-        _start_steam(prefix, client, plan["env"])
+        _start_steam(prefix, client, plan["env"], silent=False, debug_log=debug_log)
+        started_cold = True
 
     if not args.print_only and not args.steam_only and not args.direct and client:
-        steam_ready(prefix)
+        if not started_cold and not _connection_logged_in(conn_log):
+            steam_ready(prefix, min_offset=conn_offset)
 
     if args.steam_only:
         # Hand over to Steam and stop. Pressing Play in Steam is the only launch
@@ -217,7 +286,7 @@ def cmd_play(args) -> int:
             print(message)
         return EXIT_OK
 
-    wine = (str(Path(plan["wine_root"]) / "bin" / "wine") if plan["wine_root"]
+    wine = (str(bottle.wine_loader_bin(Path(plan["wine_root"]))) if plan["wine_root"]
             else (which("wine") or "wine"))
 
     if args.direct:
@@ -231,7 +300,7 @@ def cmd_play(args) -> int:
         if client is None:
             return emit_error("play", "no Steam client in the bottle - run `cs2kit setup`",
                               EXIT_NOT_READY, args.json)
-        cmd = [wine, str(client), "-applaunch", probe.APPID, *plan["options"]]
+        cmd = [wine, str(client), "-no-cef-sandbox", "-cef-disable-gpu", "-applaunch", probe.APPID, *plan["options"]]
         target_dir = client.parent
 
     if args.json or args.print_only:
@@ -241,7 +310,12 @@ def cmd_play(args) -> int:
 
     env = dict(os.environ)
     env.update(plan["env"])
-    cache = env.get("DXMT_SHADER_CACHE")
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    for toggle in ("ROSETTA_ADVERTISE_AVX", "DXMT_METALFX_SPATIAL_SWAPCHAIN"):
+        if env.get(toggle) == "0":
+            env.pop(toggle, None)
+    cache = env.get("DXMT_SHADER_CACHE_PATH")
     if cache:
         Path(cache).mkdir(parents=True, exist_ok=True)
     os.chdir(target_dir)
@@ -250,27 +324,139 @@ def cmd_play(args) -> int:
     return EXIT_OK   # pragma: no cover - execve does not return
 
 
-def _start_steam(prefix: Path, client: Path, env: Optional[Dict[str, str]] = None) -> None:
+def governor_bin() -> Optional[Path]:
+    override = os.environ.get("CS2KIT_GOVERNOR")
+    if override is not None:
+        return Path(override) if override else None
+    candidate = Path.home() / ".local" / "bin" / "cs2_governor"
+    return candidate if (candidate.is_file() and os.access(candidate, os.X_OK)) else None
+
+
+def ensure_governor() -> Optional[int]:
+    """Start native ~/.local/bin/cs2_governor if installed and not already running."""
+    import subprocess
+    pids = _pids("cs2_governor")
+    if pids:
+        return pids[0]
+    binary = governor_bin()
+    if binary is None:
+        return None
+    proc = subprocess.Popen(
+        [str(binary)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return proc.pid
+
+
+def _clear_wine_tcpip_domain(wine: str, prefix: Path, env: Dict[str, str]) -> None:
+    """Keep wineserver warm across boot and clear Tcpip\\Parameters\\Domain.
+
+    Wine's services.exe resets Domain='local' on every cold wineserver boot, causing
+    Wine 10 winhttp WPAD DNS queries ('wpad.local') to stall against mDNS/TUN proxies.
+    Stdio is redirected to DEVNULL because wineserver/services.exe inherit pipes.
+    """
+    if not (prefix / "system.reg").is_file():
+        return
+    wineserver = env.get("WINESERVER") or which("wineserver")
+    try:
+        if wineserver:
+            subprocess.run(
+                [wineserver, "-p20"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                timeout=5.0,
+            )
+        subprocess.run(
+            [wine, "wineboot", "--init"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=20.0,
+        )
+        subprocess.run(
+            [
+                wine,
+                "reg",
+                "add",
+                r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Tcpip\Parameters",
+                "/v",
+                "Domain",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "",
+                "/f",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+
+
+def _start_steam(prefix: Path, client: Path, env: Optional[Dict[str, str]] = None,
+                 silent: bool = False, debug_log: bool = False) -> None:
     clean_stale_steam()
     full = dict(os.environ)
     full.update(env or {"WINEPREFIX": str(prefix), "WINEMSYNC": "1", "WINEDEBUG": "-all"})
-    wine_root = bottle.wine_root()
+    full.pop("PYTHONPATH", None)
+    full.pop("PYTHONHOME", None)
+    for toggle in ("ROSETTA_ADVERTISE_AVX", "DXMT_METALFX_SPATIAL_SWAPCHAIN"):
+        if full.get(toggle) == "0":
+            full.pop(toggle, None)
+    try:
+        wine_root = bottle.wine_root(prefix=prefix)
+    except TypeError:
+        wine_root = bottle.wine_root()
     if wine_root:
-        full["PATH"] = f"{Path(wine_root) / 'bin'}:{full.get('PATH', '')}"
-        full["DYLD_FALLBACK_LIBRARY_PATH"] = str(Path(wine_root) / "lib")
-    wine = str(Path(wine_root) / "bin" / "wine") if wine_root else (which("wine") or "wine")
-    log = Path.home() / "CS2" / "cs2kit-app.log"
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, "a") as handle:
-        handle.write(f"starting Steam with {wine}\n")
-        handle.flush()
-        subprocess.Popen([wine, str(client), "-no-cef-sandbox"], cwd=str(client.parent),
-                         stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        full.update(bottle.wine_runtime_env(Path(wine_root), full.get("PATH", "")))
+    wine = str(bottle.wine_loader_bin(Path(wine_root))) if wine_root else (which("wine") or "wine")
+    wine_root_low = str(wine_root).lower() if wine_root else ""
+    if not ("crossover" in wine_root_low or "cx26" in wine_root_low):
+        _clear_wine_tcpip_domain(wine, prefix, full)
+    conn_log = prefix / "drive_c" / "Program Files (x86)" / "Steam" / "logs" / "connection_log.txt"
+    try:
+        conn_offset = conn_log.stat().st_size if conn_log.is_file() else 0
+    except OSError:
+        conn_offset = 0
+    cmd = [wine, str(client), *STEAM_BG_FLAGS]
+    if silent:
+        cmd.append("-silent")
+    if debug_log or os.environ.get("CS2KIT_DEBUG_LOG") == "1":
+        log = Path.home() / "CS2" / "cs2kit-app.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "a") as handle:
+            handle.write(f"starting Steam with {wine}\n")
+            handle.flush()
+            subprocess.Popen(cmd, cwd=str(client.parent),
+                             stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             env=full, start_new_session=True)
+    else:
+        subprocess.Popen(cmd, cwd=str(client.parent),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                          env=full, start_new_session=True)
     for _ in range(20):
         time.sleep(2)
         if steam_running():
-            time.sleep(10)      # let the client finish logging in before -applaunch
+            if conn_log.is_file():
+                if steam_ready(prefix, min_offset=conn_offset):
+                    try:
+                        settle = max(0.0, float(os.environ.get("CS2KIT_STEAM_SETTLE_SEC", STEAM_POST_LOGIN_SETTLE)))
+                    except ValueError:
+                        settle = STEAM_POST_LOGIN_SETTLE
+                    if settle > 0:
+                        time.sleep(settle)
+            else:
+                time.sleep(10)      # let the client finish logging in before -applaunch
             return
 
 
@@ -294,6 +480,8 @@ def register(subparsers) -> None:
                         help="report problems in a dialog (used by the launcher app)")
     parser.add_argument("--start-steam-anyway", action="store_true",
                         help="skip the readiness checks")
+    parser.add_argument("--debug-log", action="store_true",
+                        help="write launcher and Steam startup logs to ~/CS2/cs2kit-app.log")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("extra", nargs="*", help="extra launch options")
     parser.set_defaults(func=cmd_play)

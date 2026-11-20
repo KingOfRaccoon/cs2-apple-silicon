@@ -80,10 +80,15 @@ def wine_env(prefix: Path, wine_root: Path) -> Dict[str, str]:
     WINEMSYNC matters more than it looks: a wineserver started without it
     poisons the prefix, and every later process dies on `msync_init` with an
     empty log and no window."""
-    return {"WINEPREFIX": str(prefix), "WINEDEBUG": "-all", "WINEMSYNC": "1",
-            "DYLD_FALLBACK_LIBRARY_PATH": str(Path(wine_root) / "lib"),
-            "CX_ROOT": str(wine_root),
-            "PATH": f"{Path(wine_root) / 'bin'}:{os.environ.get('PATH', '')}"}
+    env = {
+        "WINEPREFIX": str(prefix),
+        "WINEDEBUG": "-all",
+        "WINEMSYNC": "1",
+        **bottle.wine_runtime_env(Path(wine_root), os.environ.get("PATH", "")),
+    }
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    return env
 
 
 def plan(args) -> List[str]:
@@ -181,7 +186,8 @@ def register(subparsers) -> None:
         "setup", help="one command: engine, DXMT, bottle, Steam, launcher",
         description="Runs every install step in order. Idempotent: re-running continues "
                     "instead of starting over.")
-    parser.add_argument("--engine", default=engine.RECOMMENDED, choices=sorted(engine.ENGINES))
+    parser.add_argument("--engine", default=engine.RECOMMENDED,
+                        choices=sorted([*engine.ENGINES, *engine.LOCAL_ENGINES]))
     parser.add_argument("--prefix", help="WINEPREFIX to build (default: ~/CS2/prefix)")
     parser.add_argument("--profile", default="balanced-1080p")
     parser.add_argument("--app-dest", default=default_app)

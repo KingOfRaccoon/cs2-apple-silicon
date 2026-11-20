@@ -50,13 +50,32 @@ def render_env_script(rec: recipe_mod.Recipe) -> str:
         "fi",
         "export WINEPREFIX",
     ]
+    from cs2kit import bottle
+
+    wine_root = bottle.wine_root()
+    if wine_root:
+        runtime = bottle.wine_runtime_env(Path(wine_root))
+        lines.extend([
+            f"export CX_ROOT={shlex.quote(runtime['CX_ROOT'])}",
+            f"export DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(runtime['DYLD_FALLBACK_LIBRARY_PATH'])}",
+            f"export WINELOADER={shlex.quote(runtime['WINELOADER'])}",
+            f"export WINESERVER={shlex.quote(runtime['WINESERVER'])}",
+            f"export WINEDLLPATH={shlex.quote(runtime['WINEDLLPATH'])}",
+            f'export PATH={shlex.quote(str(wine_root / "bin"))}:"$PATH"',
+        ])
+        if "CS2KIT_GAME_LOADER" in runtime:
+            lines.append(f"export CS2KIT_GAME_LOADER={shlex.quote(runtime['CS2KIT_GAME_LOADER'])}")
     for key, value in sorted(rec.env.items()):
-        lines.append(f"export {key}={shlex.quote(os.path.expandvars(value))}")
+        expanded = os.path.expandvars(value)
+        if key in ("ROSETTA_ADVERTISE_AVX", "DXMT_METALFX_SPATIAL_SWAPCHAIN") and expanded == "0":
+            lines.append(f"unset {key}")
+        else:
+            lines.append(f"export {key}={shlex.quote(expanded)}")
     if rec.launch_options:
         lines.append(f"export CS2KIT_LAUNCH_OPTIONS={shlex.quote(' '.join(rec.launch_options))}")
-    if "DXMT_SHADER_CACHE" in rec.env:
-        # DXMT will not create it, and a missing directory brings the warning back.
-        lines.append('mkdir -p "$DXMT_SHADER_CACHE"')
+    if "DXMT_SHADER_CACHE_PATH" in rec.env:
+        # DXMT will not create it, and a missing directory falls back to /var/folders.
+        lines.append('mkdir -p "$DXMT_SHADER_CACHE_PATH"')
     return "\n".join(lines) + "\n"
 
 
@@ -85,17 +104,159 @@ VIDEO_TXT_CAVEAT = ("the authoritative CS2Video.txt location under Wine is UNCON
                     "video settings in Steam's userdata tree and report which one worked")
 
 
-def render_video_txt(rec: recipe_mod.Recipe) -> str:
-    """CS2Video.txt - the documented black-screen workaround (T-009 step 2)."""
+def _extract_gpu_ids(text: str) -> tuple[str, str]:
+    import re
+    vendor = re.search(r'"VendorID"\s+"([^"]+)"', text)
+    device = re.search(r'"DeviceID"\s+"([^"]+)"', text)
+    return (vendor.group(1) if vendor else "4203", device.group(1) if device else "0")
+
+
+def _write_preserving_readonly(target: Path, content: str, readonly: bool = False) -> None:
+    import os
+    orig_mode = target.stat().st_mode if target.exists() else None
+    if target.exists() and orig_mode is not None and not (orig_mode & 0o200):
+        os.chmod(target, orig_mode | 0o200)
+    target.write_text(content)
+    if readonly or (orig_mode is not None and not (orig_mode & 0o200)):
+        os.chmod(target, 0o444)
+
+
+def userdata_video_targets(cfg_dir: Optional[Path] = None) -> List[Path]:
+    """Return all Steam userdata/<account_id>/730/local/cfg/cs2_video.txt targets."""
+    import os
+    candidates: List[Path] = []
+    steam_env = os.environ.get("CS2KIT_STEAM")
+    if steam_env:
+        candidates.append(Path(steam_env) / "userdata")
+    prefix_env = os.environ.get("WINEPREFIX")
+    prefix_root = Path(prefix_env) if prefix_env else (Path.home() / "CS2" / "prefix")
+    candidates.append(prefix_root / "drive_c" / "Program Files (x86)" / "Steam" / "userdata")
+    if cfg_dir and len(cfg_dir.parts) >= 6 and cfg_dir.parents[4].name == "steamapps":
+        candidates.append(cfg_dir.parents[5] / "userdata")
+
+    targets: List[Path] = []
+    seen: set[Path] = set()
+    for userdata in candidates:
+        if not userdata.is_dir():
+            continue
+        for acct in sorted(userdata.iterdir()):
+            if acct.is_dir() and acct.name.isdigit():
+                video_file = acct / "730" / "local" / "cfg" / "cs2_video.txt"
+                if video_file not in seen:
+                    seen.add(video_file)
+                    targets.append(video_file)
+    return targets
+
+
+def _ensure_autoexec_executes_cs2kit(cfg_dir: Path) -> Path:
+    import re
+    autoexec = cfg_dir / "autoexec.cfg"
+    exec_re = re.compile(r"^\s*exec\s+cs2kit(?:\.cfg)?(?:\s|$|//)", re.IGNORECASE)
+    writecfg_re = re.compile(r"^\s*host_writeconfig(?:\s|$|//)", re.IGNORECASE)
+    if not autoexec.is_file():
+        autoexec.write_text("exec cs2kit\nhost_writeconfig\n")
+        return autoexec
+    raw = autoexec.read_text()
+    lines = raw.splitlines()
+    if any(exec_re.match(line) for line in lines):
+        return autoexec
+    inserted = False
+    out_lines: List[str] = []
+    for line in lines:
+        if not inserted and writecfg_re.match(line):
+            out_lines.append("exec cs2kit")
+            inserted = True
+        out_lines.append(line)
+    if not inserted:
+        out_lines.append("exec cs2kit")
+    autoexec.write_text("\n".join(out_lines) + "\n")
+    return autoexec
+
+
+def render_video_txt(rec: recipe_mod.Recipe, vendor_id: str = "4203", device_id: str = "0") -> str:
+    """Source 2 video.cfg (Version 17) tailored for Apple Silicon TBDR + DXMT."""
     disp = rec.display
+    width = disp.get("width", 1920)
+    height = disp.get("height", 1080)
+    fullscreen = int(disp.get("fullscreen", 0))
+    coop_fullscreen = int(disp.get("coop_fullscreen", 0 if fullscreen else 1))
+    refresh_hz = int(disp.get("refresh_hz", 144 if fullscreen else 120))
+    aspect = str(disp.get("aspect", "16:9"))
+    aspect_mode = "0" if aspect.startswith("4:3") else ("2" if aspect.startswith("16:10") else "1")
+    nowindowborder = "0" if fullscreen else "1"
     return (
         '"video.cfg"\n'
         "{\n"
-        f'\t"setting.defaultres"\t\t"{disp.get("width", 1920)}"\n'
-        f'\t"setting.defaultresheight"\t\t"{disp.get("height", 1080)}"\n'
-        f'\t"setting.fullscreen"\t\t"{disp.get("fullscreen", 0)}"\n'
-        '\t"setting.coop_fullscreen"\t\t"0"\n'
-        f'\t"setting.hdr_enabled"\t\t"0"\n'
+        '\t"Version"\t\t"17"\n'
+        f'\t"VendorID"\t\t"{vendor_id}"\n'
+        f'\t"DeviceID"\t\t"{device_id}"\n'
+        '\t"setting.cpu_level"\t\t"0"\n'
+        '\t"setting.gpu_mem_level"\t\t"0"\n'
+        '\t"setting.gpu_level"\t\t"0"\n'
+        '\t"setting.knowndevice"\t\t"1"\n'
+        f'\t"setting.defaultres"\t\t"{width}"\n'
+        f'\t"setting.defaultresheight"\t\t"{height}"\n'
+        f'\t"setting.refreshrate_numerator"\t\t"{refresh_hz * 1000}"\n'
+        '\t"setting.refreshrate_denominator"\t\t"1000"\n'
+        f'\t"setting.fullscreen"\t\t"{fullscreen}"\n'
+        f'\t"setting.coop_fullscreen"\t\t"{coop_fullscreen}"\n'
+        f'\t"setting.nowindowborder"\t\t"{nowindowborder}"\n'
+        '\t"setting.mat_vsync"\t\t"0"\n'
+        '\t"setting.fullscreen_min_on_focus_loss"\t\t"0"\n'
+        '\t"setting.high_dpi"\t\t"0"\n'
+        '\t"AutoConfig"\t\t"0"\n'
+        '\t"setting.shaderquality"\t\t"0"\n'
+        '\t"setting.r_aoproxy_enable"\t\t"0"\n'
+        '\t"setting.r_aoproxy_min_dist"\t\t"3"\n'
+        '\t"setting.r_ssao"\t\t"0"\n'
+        '\t"setting.r_csgo_low_end_objects"\t\t"1"\n'
+        '\t"setting.r_texturefilteringquality"\t\t"0"\n'
+        '\t"setting.r_character_decal_resolution"\t\t"128"\n'
+        '\t"setting.r_texture_stream_max_resolution"\t\t"512"\n'
+        '\t"setting.msaa_samples"\t\t"0"\n'
+        '\t"setting.r_csgo_cmaa_enable"\t\t"0"\n'
+        '\t"setting.csm_max_num_cascades_override"\t\t"1"\n'
+        '\t"setting.csm_viewmodel_shadows"\t\t"0"\n'
+        '\t"setting.csm_max_shadow_dist_override"\t\t"380"\n'
+        '\t"setting.lb_csm_override_staticgeo_cascades"\t\t"1"\n'
+        '\t"setting.lb_csm_override_staticgeo_cascades_value"\t\t"-1"\n'
+        '\t"setting.lb_csm_override_staticgeo_cascades_animated_verts"\t\t"1"\n'
+        '\t"setting.lb_sun_csm_size_cull_threshold_texels"\t\t"28.000000"\n'
+        '\t"setting.lb_shadow_texture_width_override"\t\t"1280"\n'
+        '\t"setting.lb_shadow_texture_height_override"\t\t"1280"\n'
+        '\t"setting.lb_csm_cascade_size_override"\t\t"512"\n'
+        '\t"setting.lb_barnlight_shadowmap_scale"\t\t"0.500000"\n'
+        '\t"setting.lb_csm_draw_alpha_tested"\t\t"0"\n'
+        '\t"setting.lb_csm_draw_translucent"\t\t"0"\n'
+        '\t"setting.r_particle_cables_cast_shadows"\t\t"0"\n'
+        '\t"setting.lb_csm_cross_fade_override"\t\t"0.100000"\n'
+        '\t"setting.lb_csm_distance_fade_override"\t\t"0.050000"\n'
+        '\t"setting.lb_dynamic_shadow_resolution_base"\t\t"512"\n'
+        '\t"setting.lb_dynamic_shadow_resolution_base_cmp_shadowmapsize"\t\t"1"\n'
+        '\t"setting.sparseshadowtree_cascade_mask"\t\t"0"\n'
+        '\t"setting.sparseshadowtree_leaf_precision"\t\t"0.000100"\n'
+        '\t"setting.sparseshadowtree_plane_max_error"\t\t"0.000040"\n'
+        '\t"setting.sparseshadowtree_plane_incr_per_step"\t\t"0.000010"\n'
+        '\t"setting.lb_enable_shadow_casting"\t\t"0"\n'
+        '\t"setting.r_particle_shadows"\t\t"0"\n'
+        '\t"setting.cl_particle_fallback_base"\t\t"10"\n'
+        '\t"setting.cl_particle_fallback_multiplier"\t\t"2.500000"\n'
+        '\t"setting.r_particle_max_detail_level"\t\t"0"\n'
+        '\t"setting.r_csgo_mboit_force_mixed_resolution"\t\t"1"\n'
+        '\t"setting.r_csgo_fsr_upsample"\t\t"0"\n'
+        '\t"setting.mat_viewportscale"\t\t"1"\n'
+        '\t"setting.sc_hdr_enabled_override"\t\t"3"\n'
+        '\t"setting.videocfg_shadow_quality"\t\t"0"\n'
+        '\t"setting.videocfg_dynamic_shadows"\t\t"0"\n'
+        '\t"setting.videocfg_texture_detail"\t\t"0"\n'
+        '\t"setting.videocfg_particle_detail"\t\t"0"\n'
+        '\t"setting.videocfg_ao_detail"\t\t"0"\n'
+        '\t"setting.videocfg_hdr_detail"\t\t"3"\n'
+        '\t"setting.videocfg_fsr_detail"\t\t"0"\n'
+        '\t"setting.hdr_enabled"\t\t"0"\n'
+        '\t"setting.monitor_index"\t\t"0"\n'
+        '\t"setting.r_low_latency"\t\t"0"\n'
+        f'\t"setting.aspectratiomode"\t\t"{aspect_mode}"\n'
         "}\n"
     )
 
@@ -121,22 +282,47 @@ def apply(rec: recipe_mod.Recipe, write_cfg: bool = True, write_video: bool = Fa
 
     cfg_dir = csgo_cfg_dir()
     cfg_written: Optional[str] = None
+    autoexec_written: Optional[str] = None
     if write_cfg and cfg_dir:
         target = cfg_dir / CFG_NAME
         if not dry_run:
             target.write_text(render_cfg(rec))
+            autoexec_written = str(_ensure_autoexec_executes_cs2kit(cfg_dir))
+        else:
+            autoexec_written = str(cfg_dir / "autoexec.cfg")
         cfg_written = str(target)
         written.append(cfg_written)
+        written.append(autoexec_written)
 
     video_written: Optional[str] = None
-    if write_video and (cfg_dir or video_path):
-        target = Path(video_path) if video_path else (cfg_dir / "CS2Video.txt")
-        if not dry_run:
-            target.parent.mkdir(parents=True, exist_ok=True)
-        if not dry_run:
-            target.write_text(render_video_txt(rec))
-        video_written = str(target)
-        written.append(video_written)
+    userdata_videos: List[str] = []
+    userdata_targets = userdata_video_targets(cfg_dir) if write_video and not video_path else []
+    if write_video and (cfg_dir or video_path or userdata_targets):
+        if video_path:
+            target = Path(video_path)
+            if not dry_run:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _write_preserving_readonly(target, render_video_txt(rec))
+            video_written = str(target)
+            written.append(video_written)
+        elif cfg_dir:
+            target = cfg_dir / "CS2Video.txt"
+            if not dry_run:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                _write_preserving_readonly(target, render_video_txt(rec))
+            video_written = str(target)
+            written.append(video_written)
+        for acct_video in userdata_targets:
+            vid, did = ("4203", "0")
+            if acct_video.is_file():
+                vid, did = _extract_gpu_ids(acct_video.read_text())
+            if not dry_run:
+                acct_video.parent.mkdir(parents=True, exist_ok=True)
+                _write_preserving_readonly(
+                    acct_video, render_video_txt(rec, vendor_id=vid, device_id=did), readonly=True
+                )
+            userdata_videos.append(str(acct_video))
+            written.append(str(acct_video))
 
     record = {
         "name": rec.name,
@@ -145,7 +331,9 @@ def apply(rec: recipe_mod.Recipe, write_cfg: bool = True, write_video: bool = Fa
         "applied": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "env_script": str(env_path),
         "cfg": cfg_written,
+        "autoexec": autoexec_written,
         "video_txt": video_written,
+        "userdata_video_txts": userdata_videos,
         "launch_options": rec.launch_options,
         "env": rec.env,
     }

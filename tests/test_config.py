@@ -23,7 +23,7 @@ def test_apply_writes_the_game_cfg_only_when_cs2_is_installed(sandbox, cs2_tree)
     cfg_dir.mkdir(parents=True)
     result = config.apply(recipe_mod.resolve("competitive-lowest-latency"), write_video=True)
     cfg = (cfg_dir / config.CFG_NAME).read_text()
-    assert 'm_rawinput "1"' in cfg and "provenance" in cfg
+    assert 'rate "786432"' in cfg and "provenance" in cfg
     video = (cfg_dir / "CS2Video.txt").read_text()
     assert '"setting.defaultres"\t\t"1280"' in video
     assert '"setting.fullscreen"\t\t"1"' in video
@@ -77,3 +77,30 @@ def test_video_path_override(sandbox, tmp_path):
     result = config.apply(recipe_mod.resolve("balanced-1080p"), write_video=True, video_path=target)
     assert result["record"]["video_txt"] == str(target)
     assert "setting.fullscreen" in target.read_text()
+
+
+def test_apply_updates_autoexec_and_readonly_userdata_cs2_video(sandbox, cs2_tree):
+    cfg_dir = cs2_tree.parent.parent / "csgo" / "cfg"
+    cfg_dir.mkdir(parents=True)
+    autoexec = cfg_dir / "autoexec.cfg"
+    autoexec.write_text('echo "custom"\nhost_writeconfig\n')
+
+    acct_video = sandbox.prefix / "drive_c" / "Program Files (x86)" / "Steam" / "userdata" / "12345" / "730" / "local" / "cfg" / "cs2_video.txt"
+    acct_video.parent.mkdir(parents=True)
+    acct_video.write_text('"video.cfg"\n{\n\t"VendorID"\t\t"4203"\n\t"DeviceID"\t\t"9999"\n}\n')
+    acct_video.chmod(0o444)
+
+    result = config.apply(recipe_mod.resolve("balanced-1080p"), write_video=True)
+    assert str(acct_video) in result["written"]
+
+    autoexec_lines = autoexec.read_text().splitlines()
+    assert autoexec_lines == ['echo "custom"', "exec cs2kit", "host_writeconfig"]
+
+    rendered = acct_video.read_text()
+    assert '"Version"\t\t"17"' in rendered
+    assert '"VendorID"\t\t"4203"' in rendered
+    assert '"DeviceID"\t\t"9999"' in rendered
+    assert '"setting.coop_fullscreen"\t\t"1"' in rendered
+    assert '"AutoConfig"\t\t"0"' in rendered
+    assert '"setting.sc_hdr_enabled_override"\t\t"3"' in rendered
+    assert (acct_video.stat().st_mode & 0o777) == 0o444

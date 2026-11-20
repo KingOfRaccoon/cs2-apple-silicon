@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import struct
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,9 +20,283 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from cs2kit import probe, recipe as recipe_mod
 from cs2kit.util import (EXIT_FAIL, EXIT_OK, FAIL, PASS, WARN, Check,
-                         Proc, emit_error, run, steam_root, which, wineprefix, write_json)
+                         Proc, emit_error, repo_root, run, state_dir, steam_root, which, wineprefix, write_json)
 
 WINE_KEY = r"HKEY_CURRENT_USER\Software\Wine"
+SERVICES_KEY = r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services"
+STEAM_VALVE_KEY = r"HKEY_CURRENT_USER\Software\Valve\Steam"
+DISABLED_SERVICES = ("BITS", "Spooler", "wuauserv", "wineusb")
+WINE_HOST_APP_NAME = "CS2KitWine.app"
+_LSREGISTER = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+WINE_HOST_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Counter-Strike 2</string>
+  <key>CFBundleDisplayName</key><string>Counter-Strike 2</string>
+  <key>CFBundleIdentifier</key><string>org.cs2kit.winehost</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleExecutable</key><string>wine</string>
+  <key>CFBundleIconFile</key><string>cs2kit</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>
+  <key>LSSupportsGameMode</key><true/>
+  <key>GCSupportsGameMode</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppSleepDisabled</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Counter-Strike 2 voice chat microphone access.</string>
+  <key>NSPrincipalClass</key><string>WineApplication</string>
+</dict>
+</plist>
+"""
+
+_WINE_HOST_EMBEDDED_PLIST = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+    b'"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    b'<plist version="1.0"><dict>'
+    b'<key>CFBundleExecutable</key><string>wine</string>'
+    b'<key>CFBundleIdentifier</key><string>org.cs2kit.winehost</string>'
+    b'<key>CFBundleName</key><string>Counter-Strike 2</string>'
+    b'<key>CFBundlePackageType</key><string>APPL</string>'
+    b'<key>CFBundleShortVersionString</key><string>1.0</string>'
+    b'<key>CFBundleVersion</key><string>1.0</string>'
+    b'<key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>'
+    b'<key>LSSupportsGameMode</key><true/>'
+    b'<key>GCSupportsGameMode</key><true/>'
+    b'<key>NSAppSleepDisabled</key><true/>'
+    b'<key>NSHighResolutionCapable</key><true/>'
+    b'<key>NSPrincipalClass</key><string>WineApplication</string>'
+    b'<key>NSMicrophoneUsageDescription</key><string>Counter-Strike 2 voice chat.</string>'
+    b'</dict></plist>\n'
+)
+
+
+def wine_loader_bin(wine_root: Path) -> Path:
+    """Return the bundled Game Mode wineloader when staged, else bin/wine."""
+    root = Path(wine_root)
+    bundled = root / WINE_HOST_APP_NAME / "Contents" / "MacOS" / "wine"
+    if bundled.is_file():
+        return bundled
+    return root / "bin" / "wine"
+
+
+def _wine_root_from_binary(wine_bin: Path) -> Path:
+    p = Path(wine_bin)
+    if (len(p.parts) >= 4 and p.parent.name == "MacOS"
+            and p.parents[1].name == "Contents" and p.parents[2].name == WINE_HOST_APP_NAME):
+        return p.parents[3]
+    return p.parent.parent
+
+
+def _replace_symlink(link_path: Path, target: Path) -> None:
+    if link_path.is_symlink() or link_path.is_file():
+        link_path.unlink()
+    elif link_path.is_dir():
+        shutil.rmtree(link_path)
+    link_path.symlink_to(target)
+
+
+def _find_macho64_info_plist(data: bytes) -> Optional[Tuple[int, int]]:
+    """Locate the file offset and size of (__TEXT,__info_plist) in a 64-bit Mach-O."""
+    if len(data) < 32:
+        return None
+    magic, _cputype, _cpusub, _filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack_from("<IIIIIIII", data, 0)
+    if magic != 0xFEEDFACF or 32 + sizeofcmds > len(data):
+        return None
+    offset = 32
+    end = 32 + sizeofcmds
+    for _ in range(ncmds):
+        if offset + 8 > end:
+            return None
+        cmd, cmdsize = struct.unpack_from("<II", data, offset)
+        if cmdsize < 8 or offset + cmdsize > end:
+            return None
+        if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+            segname = data[offset + 8:offset + 24].split(b"\x00", 1)[0]
+            if segname == b"__TEXT":
+                nsects = struct.unpack_from("<I", data, offset + 64)[0]
+                sect_off = offset + 72
+                for _ in range(nsects):
+                    if sect_off + 80 > offset + cmdsize:
+                        break
+                    sectname = data[sect_off:sect_off + 16].split(b"\x00", 1)[0]
+                    if sectname == b"__info_plist":
+                        _addr, size, foff = struct.unpack_from("<QQI", data, sect_off + 32)
+                        if foff + size <= len(data) and size > 0:
+                            return foff, size
+                        return None
+                    sect_off += 80
+        offset += cmdsize
+    return None
+
+
+def _is_adhoc_or_unsigned(wine_bin: Path) -> bool:
+    """Return True only when the binary is unsigned or ad-hoc signed without Hardened Runtime."""
+    codesign = which("codesign")
+    if not codesign:
+        return False
+    proc = run([codesign, "-dv", str(wine_bin)], timeout=10)
+    info = f"{proc.out}\n{proc.err}"
+    if "code object is not signed at all" in info:
+        return True
+    if not proc.ok:
+        return False
+    if "flags=0x10000(runtime)" in info or "(runtime)" in info:
+        return False
+    for line in info.splitlines():
+        if line.startswith("TeamIdentifier=") and line != "TeamIdentifier=not set":
+            return False
+    return "Signature=adhoc" in info or "flags=0x2(adhoc)" in info
+
+
+def _patch_adhoc_wine_info_plist(wine_bin: Path) -> bool:
+    """Strip embedded LSUIElement=1 from ad-hoc Mach-O loaders inside CS2KitWine.app.
+
+    Upstream Wine/Sikarugir loaders bake `LSUIElement=1` and `org.winehq.wine`
+    into `(__TEXT,__info_plist)`, which overrides the outer bundle Info.plist
+    and prevents macOS `gamepolicyd` from enabling Game Mode. Developer-ID
+    and Hardened Runtime binaries (e.g. CrossOver) are never altered.
+    """
+    try:
+        raw = wine_bin.read_bytes()
+    except OSError:
+        return False
+    loc = _find_macho64_info_plist(raw)
+    if not loc:
+        return False
+    foff, size = loc
+    current = raw[foff:foff + size]
+    if b"LSUIElement" not in current and b"org.winehq.wine" not in current:
+        return False
+    if len(_WINE_HOST_EMBEDDED_PLIST) > size:
+        return False
+    if not _is_adhoc_or_unsigned(wine_bin):
+        return False
+
+    codesign = which("codesign")
+    if not codesign:
+        return False
+    patched = bytearray(raw)
+    patched[foff:foff + size] = _WINE_HOST_EMBEDDED_PLIST + b"\n" * (size - len(_WINE_HOST_EMBEDDED_PLIST))
+    try:
+        wine_bin.write_bytes(bytes(patched))
+        res = run([codesign, "--force", "--sign", "-", "--identifier", "org.cs2kit.winehost", str(wine_bin)],
+                  timeout=10)
+        if not res.ok:
+            wine_bin.write_bytes(raw)
+            return False
+    except OSError:
+        try:
+            wine_bin.write_bytes(raw)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _select_game_bundle_loader(root: Path) -> Tuple[Path, bool]:
+    """Pick the preloader binary for CS2KitWine.app on ad-hoc Wine 11 builds.
+
+    Wine 11 separates `bin/wine` (`tools/wine/wine` with a 4 GB `__PAGEZERO`,
+    unable to map `0x7ffe0000` directly) from `lib/wine/x86_64-unix/wine`
+    (`loader/wine` with `WINE_RESERVE` and embedded `__info_plist`). Use the
+    ad-hoc preloader + sibling `ntdll.so` symlink when `bin/wine` has no
+    embedded plist, while leaving Developer-ID/Hardened CrossOver untouched.
+    """
+    src_wine = root / "bin" / "wine"
+    unix_dir = root / "lib" / "wine" / "x86_64-unix"
+    unix_preloader = unix_dir / "wine"
+    unix_ntdll = unix_dir / "ntdll.so"
+    if not unix_preloader.is_file() or not unix_ntdll.is_file():
+        return src_wine, False
+    try:
+        bin_raw = src_wine.read_bytes()
+    except OSError:
+        return src_wine, False
+    if _find_macho64_info_plist(bin_raw) is not None:
+        return src_wine, False
+    if not _is_adhoc_or_unsigned(unix_preloader):
+        return src_wine, False
+    return unix_preloader, True
+
+
+def ensure_wine_game_bundle(wine_root: Path) -> Optional[Path]:
+    """Wrap <wine_root>/bin/wine inside CS2KitWine.app for macOS Game Mode."""
+    root = Path(wine_root)
+    src_wine = root / "bin" / "wine"
+    if not src_wine.is_file() or not (root / "lib" / "wine").is_dir():
+        return None
+    loader_src, needs_ntdll_link = _select_game_bundle_loader(root)
+
+    app_dir = root / WINE_HOST_APP_NAME
+    contents = app_dir / "Contents"
+    macos = contents / "MacOS"
+    resources = contents / "Resources"
+    macos.mkdir(parents=True, exist_ok=True)
+    resources.mkdir(parents=True, exist_ok=True)
+
+    dst_wine = macos / "wine"
+    if dst_wine.exists() or dst_wine.is_symlink():
+        dst_wine.unlink()
+    # Preserve Developer ID / Hardened Runtime signatures verbatim; only patch
+    # embedded LSUIElement=1 on ad-hoc Mach-O loaders so Game Mode can engage.
+    shutil.copy2(loader_src, dst_wine)
+    dst_wine.chmod(0o755)
+    _patch_adhoc_wine_info_plist(dst_wine)
+
+    ntdll_link = macos / "ntdll.so"
+    if needs_ntdll_link:
+        _replace_symlink(ntdll_link, Path("..") / ".." / ".." / "lib" / "wine" / "x86_64-unix" / "ntdll.so")
+    elif ntdll_link.exists() or ntdll_link.is_symlink():
+        ntdll_link.unlink()
+
+    wineloader_link = macos / "wineloader"
+    if wineloader_link.exists() or wineloader_link.is_symlink():
+        wineloader_link.unlink()
+    wineloader_link.symlink_to("wine")
+
+    (contents / "Info.plist").write_text(WINE_HOST_PLIST)
+    (contents / "PkgInfo").write_text("APPL????")
+
+    icon = repo_root() / "assets" / "cs2kit.icns"
+    if icon.is_file():
+        shutil.copy2(icon, resources / "cs2kit.icns")
+
+    _replace_symlink(contents / "lib", Path("..") / ".." / "lib")
+    for sub in ("lib64", "share"):
+        if (root / sub).exists():
+            _replace_symlink(contents / sub, Path("..") / ".." / sub)
+
+    if not os.environ.get("PYTEST_CURRENT_TEST") and Path(_LSREGISTER).is_file():
+        engines_dir = Path(state_dir()) / "engines"
+        if engines_dir.is_dir():
+            for sibling_app in sorted(engines_dir.glob(f"*/wswine.bundle/{WINE_HOST_APP_NAME}")):
+                if sibling_app.resolve() != app_dir.resolve():
+                    run([_LSREGISTER, "-u", str(sibling_app)], timeout=10)
+        run([_LSREGISTER, "-f", str(app_dir)], timeout=10)
+    return dst_wine
+
+
+def wine_runtime_env(wine_root: Path, base_path: Optional[str] = None) -> Dict[str, str]:
+    """Runtime loader and DLL search environment for a Wine tree."""
+    root = Path(wine_root)
+    dyld_dirs = [str(root / "lib64"), str(root / "lib")] if (root / "lib64").is_dir() else [str(root / "lib")]
+    env = {
+        "DYLD_FALLBACK_LIBRARY_PATH": ":".join(dyld_dirs),
+        "CX_ROOT": str(root),
+        "WINELOADER": str(wine_loader_bin(root)),
+        "WINESERVER": str(root / "bin" / "wineserver"),
+        "WINEDLLPATH": str(root / "lib" / "wine"),
+        "PATH": f"{root / 'bin'}:{base_path}" if base_path else str(root / "bin"),
+    }
+    bundled = root / WINE_HOST_APP_NAME / "Contents" / "MacOS" / "wine"
+    if bundled.is_file():
+        env["CS2KIT_GAME_LOADER"] = str(bundled)
+    return env
 
 #: The one true install line. `brew install --cask gcenx/wine/wine-crossover` is
 #: DEAD - the cask was deleted from the tap on 2026-04-16 and had shipped Wine
@@ -46,7 +322,15 @@ class WineRunner:
 
     def __post_init__(self) -> None:
         self.prefix = Path(self.prefix)
-        self.wine = self.wine or which("wine")
+        if not self.wine:
+            try:
+                root = wine_root(prefix=self.prefix)
+            except TypeError:
+                root = wine_root()
+            if root and (root / "bin" / "wine").is_file():
+                self.wine = str(root / "bin" / "wine")
+            else:
+                self.wine = which("wine")
 
     def available(self) -> bool:
         return bool(self.wine)
@@ -55,6 +339,9 @@ class WineRunner:
         env = {"WINEPREFIX": str(self.prefix), "WINEDEBUG": "-all"}
         env.update({k: str(v) for k, v in self.env.items()})
         env["WINEPREFIX"] = str(self.prefix)
+        if self.wine:
+            root = _wine_root_from_binary(Path(self.wine))
+            env.update(wine_runtime_env(root, os.environ.get("PATH", "")))
         return env
 
     def __call__(self, *args: str, timeout: float = 180.0) -> Proc:
@@ -73,6 +360,10 @@ class WineRunner:
         return self("reg", "add", key, "/v", name, "/t", "REG_SZ", "/d", value, "/f",
                     timeout=timeout)
 
+    def reg_add_dword(self, key: str, name: str, value: int, timeout: float = 60.0) -> Proc:
+        return self("reg", "add", key, "/v", name, "/t", "REG_DWORD", "/d", str(int(value)), "/f",
+                    timeout=timeout)
+
     def reg_query(self, key: str, name: str) -> Optional[str]:
         proc = self("reg", "query", key, "/v", name, timeout=60.0)
         if self.dry_run or not proc.ok:
@@ -81,6 +372,8 @@ class WineRunner:
             parts = line.split(None, 2)
             if len(parts) == 3 and parts[0].lower() == name.lower():
                 return parts[2].strip()
+            if len(parts) == 2 and parts[0].lower() == name.lower() and parts[1].upper() == "REG_SZ":
+                return ""
         return None
 
 
@@ -179,8 +472,19 @@ def wine_root(explicit: Optional[str] = None, prefix: Optional[Path] = None) -> 
             return found
     # 3. an engine installed by `cs2kit engine install`
     engines = Path(os.environ.get("CS2KIT_HOME", Path.home() / ".cs2kit")) / "engines"
+    for meta in sorted(engines.glob("*/cs2kit-engine.json")):
+        try:
+            data = json.loads(meta.read_text())
+            rec = ok(Path(data.get("wine_root", "")))
+            if rec:
+                return rec
+        except Exception:
+            pass
     for candidate in sorted(engines.glob("*/*/lib/wine")) + sorted(engines.glob("*/lib/wine")):
-        return candidate.parent
+        root = candidate.parent.parent if candidate.parent.name == "lib" else candidate.parent
+        res = ok(root)
+        if res:
+            return res
     return None
 
 
@@ -239,6 +543,33 @@ def restore_wine_dlls(wine: Optional[Path] = None, dry_run: bool = False) -> Lis
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(slot, dest)
     return restored
+
+
+def detect_dxmt_version(source: Optional[Path]) -> Optional[str]:
+    """Read DXMT's embedded version tag from x86_64-windows/d3d11.dll."""
+    if not source:
+        return None
+    src = Path(source)
+    candidates = [src / "x86_64-windows" / "d3d11.dll"]
+    if not candidates[0].is_file() and src.is_dir():
+        candidates = [
+            p for p in sorted(src.rglob("d3d11.dll"))
+            if p.parent.name == "x86_64-windows"
+        ]
+    dll = next((p for p in candidates if p.is_file()), None)
+    if not dll:
+        return None
+    try:
+        blob = dll.read_bytes()
+    except OSError:
+        return None
+    m = re.search(rb"DXMT D3D\x00+(?: FL_\x00+ \x00+)?([0-9A-Za-z._+-]{3,64})\x00", blob)
+    if not m:
+        return None
+    ver = m.group(1).decode("ascii", errors="ignore")
+    if re.fullmatch(r"[0-9a-f]{7,40}", ver):
+        return f"main-{ver[:8]}"
+    return ver
 
 
 def install_dxmt(rec: recipe_mod.Recipe, source: Path, prefix: Path,
@@ -312,6 +643,24 @@ def install_dxmt(rec: recipe_mod.Recipe, source: Path, prefix: Path,
         src = available["x86_64-windows"].get(name)
         if src:
             place(src, system32 / name)
+    if build == "builtin" and not dry_run and wine:
+        booted = exists(prefix)
+        syswow64 = prefix / "drive_c" / "windows" / "syswow64"
+        for sys_dir, abi in ((system32, "x86_64-windows"), (syswow64, "i386-windows")):
+            names = set(available[abi]) | {"d3d11.dll", "dxgi.dll", "d3d10core.dll"}
+            for dll_name in sorted(names):
+                if not dll_name.lower().endswith(".dll"):
+                    continue
+                prefix_dll = sys_dir / dll_name
+                tree_dll = Path(wine) / "lib" / "wine" / abi / dll_name
+                if tree_dll.is_file():
+                    if prefix_dll.is_file():
+                        if prefix_dll.read_bytes() != tree_dll.read_bytes():
+                            shutil.copy2(tree_dll, prefix_dll)
+                    elif booted and sys_dir.is_dir():
+                        shutil.copy2(tree_dll, prefix_dll)
+                elif prefix_dll.is_file():
+                    prefix_dll.unlink()
     return copied
 
 
@@ -321,9 +670,20 @@ def create(rec: recipe_mod.Recipe, prefix: Optional[Path] = None,
            wine: Optional[Path] = None) -> Dict[str, Any]:
     rec.require_valid()
     prefix = Path(prefix or wineprefix())
-    runner = runner or WineRunner(prefix=prefix, env=rec.env, dry_run=dry_run)
+    wine_path = Path(wine) if wine else wine_root(rec.wine_root, prefix=prefix)
+    if runner is None:
+        explicit_wine = (
+            str(wine_path / "bin" / "wine")
+            if (wine is not None and wine_path and (wine_path / "bin" / "wine").is_file())
+            else None
+        )
+        runner = WineRunner(prefix=prefix, env=rec.env, dry_run=dry_run, wine=explicit_wine)
     if not dry_run and not runner.available():
         raise BottleError("wine is not installed - T-004 first")
+
+    dxmt_copied: List[str] = []
+    if dxmt_source and rec.dxmt_build == "builtin":
+        dxmt_copied = install_dxmt(rec, Path(dxmt_source), prefix, wine=wine_path, dry_run=dry_run)
 
     prefix.mkdir(parents=True, exist_ok=True)
     boot = runner("wineboot", "--init", timeout=600.0)
@@ -334,20 +694,52 @@ def create(rec: recipe_mod.Recipe, prefix: Optional[Path] = None,
         proc = runner.reg_add(key, name, value)
         if not proc.ok and not dry_run:
             raise BottleError(f"reg add {key} {name} failed: {proc.err or proc.out}")
+    for service in DISABLED_SERVICES:
+        runner.reg_add_dword(f"{SERVICES_KEY}\\{service}", "Start", 4)
+    runner.reg_add_dword(STEAM_VALVE_KEY, "GPUAccelWebViewsV3", 0)
+    runner.reg_add_dword(STEAM_VALVE_KEY, "GPUAccelWebViews", 0)
 
-    dxmt_copied: List[str] = []
-    wine = Path(wine) if wine else wine_root(rec.wine_root)
     if dxmt_source:
-        dxmt_copied = install_dxmt(rec, Path(dxmt_source), prefix, wine=wine, dry_run=dry_run)
+        if rec.dxmt_build == "builtin":
+            if not dry_run:
+                system32 = prefix / "drive_c" / "windows" / "system32"
+                system32.mkdir(parents=True, exist_ok=True)
+                for name in rec.dxmt_prefix_files or ["winemetal.dll"]:
+                    src = Path(dxmt_source) / "x86_64-windows" / name
+                    if not src.is_file():
+                        matches = [
+                            p for p in sorted(Path(dxmt_source).rglob(name))
+                            if p.parent.name == "x86_64-windows"
+                        ]
+                        src = matches[0] if matches else src
+                    if src.is_file():
+                        shutil.copy2(src, system32 / name)
+                if wine_path:
+                    syswow64 = prefix / "drive_c" / "windows" / "syswow64"
+                    for sys_dir, abi in ((system32, "x86_64-windows"), (syswow64, "i386-windows")):
+                        if not sys_dir.is_dir():
+                            continue
+                        src_abi_dir = Path(dxmt_source) / abi
+                        if not src_abi_dir.is_dir():
+                            continue
+                        for src_dll in sorted(src_abi_dir.glob("*.dll")):
+                            tree_dll = Path(wine_path) / "lib" / "wine" / abi / src_dll.name
+                            if tree_dll.is_file():
+                                dst_dll = sys_dir / src_dll.name
+                                if not dst_dll.is_file() or dst_dll.read_bytes() != tree_dll.read_bytes():
+                                    shutil.copy2(tree_dll, dst_dll)
+        else:
+            dxmt_copied = install_dxmt(rec, Path(dxmt_source), prefix, wine=wine_path, dry_run=dry_run)
 
     state = {
         "recipe_name": rec.name,
         "recipe_hash": rec.hash(),
         "recipe_source": rec.source,
-        "dxmt_version": rec.dxmt.get("release") if dxmt_source else read_state(prefix).get("dxmt_version"),
+        "dxmt_version": (detect_dxmt_version(Path(dxmt_source)) or rec.dxmt.get("release"))
+        if dxmt_source else read_state(prefix).get("dxmt_version"),
         "dxmt_build": rec.dxmt_build,
         "dxmt_files": dxmt_copied,
-        "wine_root": str(wine) if wine else None,
+        "wine_root": str(wine_path) if wine_path else None,
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "env": rec.env,
         "launch_options": rec.launch_options,
@@ -371,7 +763,7 @@ def diff(rec: recipe_mod.Recipe, prefix: Optional[Path] = None,
                 for key, name, value in desired_registry(rec)}
     for key, name, value in desired_registry(rec):
         actual = runner.reg_query(key, name)
-        if (actual or "") != value:
+        if actual != value:
             short = key.replace(WINE_KEY, "Wine") + "\\" + name
             drift[short] = {"expected": value, "actual": actual}
     return drift
@@ -388,6 +780,11 @@ def repair(rec: recipe_mod.Recipe, prefix: Optional[Path] = None,
         if short in drift:
             runner.reg_add(key, name, value)
             fixed.append(short)
+    if runner.available():
+        for service in DISABLED_SERVICES:
+            runner.reg_add_dword(f"{SERVICES_KEY}\\{service}", "Start", 4)
+        runner.reg_add_dword(STEAM_VALVE_KEY, "GPUAccelWebViewsV3", 0)
+        runner.reg_add_dword(STEAM_VALVE_KEY, "GPUAccelWebViews", 0)
     state = read_state(prefix)
     state.update({"recipe_name": rec.name, "recipe_hash": rec.hash(),
                   "repaired": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
@@ -567,16 +964,19 @@ def migrate_macos_install(dest: Optional[Path] = None, dry_run: bool = False) ->
 
 
 def library_conflict(prefix: Optional[Path] = None) -> Optional[str]:
-    """Is the bottle's library inside the macOS Steam library? That is the trap."""
+    """Is the bottle's library inside the macOS Steam library or CrossOver? That is the trap."""
     prefix = Path(prefix or wineprefix())
     link = prefix / "drive_c" / "Program Files (x86)" / "Steam" / "steamapps"
     try:
         resolved = link.resolve()
     except OSError:
         return None
+    resolved_str = str(resolved)
+    if link.is_symlink() and "CrossOver/Bottles" in resolved_str:
+        return resolved_str
     macos = (steam_root() / "steamapps").resolve()
-    if resolved == macos or str(resolved).startswith(str(macos) + os.sep):
-        return str(resolved)
+    if resolved == macos or resolved_str.startswith(str(macos) + os.sep):
+        return resolved_str
     return None
 
 

@@ -16,7 +16,7 @@ The layout below is **CONFIRMED from the current implementation**, rather than a
 | Launcher | `/Applications/CS2Kit.app` or `~/Applications/CS2Kit.app` | `setup --app-dest` or `app create --dest` can choose another path. |
 | Bottle / prefix | `~/CS2/prefix` | `--prefix` or `WINEPREFIX`; setup also uses `CS2KIT_SETUP_HOME/prefix` when neither is supplied. |
 | Engines and downloaded engine archives | `~/.cs2kit/engines` | `CS2KIT_HOME/engines`; `engine install --dest` can put an extracted engine elsewhere. |
-| Profiles, baselines, benchmarks, reports, caches | `~/.cs2kit` | `CS2KIT_HOME` changes the state location. A profile's `DXMT_SHADER_CACHE` can point elsewhere, including the default `~/.cs2kit/shader-cache`. |
+| Profiles, baselines, benchmarks, reports, caches | `~/.cs2kit` | `CS2KIT_HOME` changes the state location. A profile's `DXMT_SHADER_CACHE_PATH` can point elsewhere, including the default `~/.cs2kit/shader-cache`. |
 | DXMT and installer downloads | `~/CS2/dxmt`, `~/CS2/downloads` | `CS2KIT_SETUP_HOME` changes the setup directory. |
 | Game library | `~/CS2/library` | `CS2KIT_LIBRARY`, `bottle migrate --dest`, or `bottle link-steamapps --target` can choose another location. |
 | Manual Wine / wrapper extracts | Often `~/CS2/engine` or `~/CS2/wine` | Check the directory used in the manual installation commands. |

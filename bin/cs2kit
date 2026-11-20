@@ -39,9 +39,19 @@ pick_python3() {
 }
 
 main() {
-  local here python_bin message arg osascript_bin
+  local here python_bin message arg osascript_bin src
   local gui=false print_only=false
-  here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  src="${BASH_SOURCE[0]}"
+  while [ -L "$src" ]; do
+    local target
+    target="$(readlink "$src")"
+    if [[ "$target" == /* ]]; then
+      src="$target"
+    else
+      src="$(dirname "$src")/$target"
+    fi
+  done
+  here="$(cd "$(dirname "$src")/.." && pwd)"
   export PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}"
   export CS2KIT_REPO="${CS2KIT_REPO:-$here}"
 

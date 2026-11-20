@@ -10,6 +10,7 @@ user would.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -29,7 +30,7 @@ STEAM_EXE = STEAM_DIR / "steam.exe"
 #: `-no-cef-sandbox` is not optional under Wine: with the sandbox on, Steam's
 #: Chromium helper cannot talk to the client and Steam dies on startup with
 #: "Unexpected transport error ... (0x3008)" - measured 2026-08-24.
-STEAM_CLIENT_FLAGS = ["-no-cef-sandbox"]
+STEAM_CLIENT_FLAGS = ["-no-cef-sandbox", "-cef-disable-gpu"]
 
 
 def steam_exe(prefix: Optional[Path] = None) -> Optional[Path]:
@@ -60,12 +61,22 @@ def launch_env(rec: Optional[recipe_mod.Recipe], prefix: Path) -> Dict[str, str]
     # the effective environment at the process boundary, including saved keys.
     recipe_mod.Recipe("launch", {"schema": 1, "name": "launch", "kind": "profile",
                                 "provenance": "effective launch environment", "env": env}).require_valid()
-    return {"WINEPREFIX": str(prefix), **env}
+    out: Dict[str, str] = {
+        "WINEPREFIX": str(prefix),
+        **{k: os.path.expandvars(v) for k, v in env.items()},
+    }
+    wine_root = bottle.wine_root(prefix=prefix)
+    if wine_root:
+        out.update(bottle.wine_runtime_env(Path(wine_root), os.environ.get("PATH", "")))
+    return out
 
 
 def build_command(rec: Optional[recipe_mod.Recipe], prefix: Path,
                   extra: Optional[List[str]] = None) -> List[str]:
-    wine = which("wine") or "wine"
+    wine_root = bottle.wine_root(prefix=prefix)
+    wine = (str(bottle.wine_loader_bin(wine_root))
+            if wine_root and (wine_root / "bin" / "wine").is_file()
+            else (which("wine") or "wine"))
     exe = steam_exe(prefix)
     options = list((rec.launch_options if rec else config.active().get("launch_options")) or [])
     options += list(extra or [])

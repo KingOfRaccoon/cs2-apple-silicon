@@ -17,11 +17,16 @@ def stop(prefix: Optional[Path] = None, force: bool = False, log=print) -> Dict[
         result.update(ok=True, detail="no bottle at the selected prefix")
         return result
     wine_root = bottle.wine_root(prefix=prefix)
-    server = Path(wine_root) / "bin" / "wineserver" if wine_root else None
+    wine_root_path = Path(wine_root) if wine_root else None
+    server = wine_root_path / "bin" / "wineserver" if wine_root_path else None
     if server is None or not server.is_file():
         result["detail"] = "cannot locate this bottle's wineserver; no processes were signalled"
         return result
-    env = {"WINEPREFIX": str(prefix)}
+    env = {
+        "WINEPREFIX": str(prefix),
+        "DYLD_FALLBACK_LIBRARY_PATH": str(wine_root_path / "lib"),
+        "CX_ROOT": str(wine_root_path),
+    }
     # Wine selects its server by the prefix directory's device/inode. It does
     # not search command-line arguments or terminate other bottles.
     killed = run([str(server), "-k9" if force else "-k"], timeout=30, env=env)

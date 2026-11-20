@@ -266,6 +266,89 @@ def _environment_checks(snap: Dict[str, Any]) -> List[Check]:
                      "render at 1920x1080 or lower; native costs roughly 4x (T-009)"
                      if hidpi and not wants_hidpi else "", "T-009"))
     out.append(config.active_check())
+    import json as _json
+    import os as _os
+    import subprocess as _subprocess
+
+    gov_override = _os.environ.get("CS2KIT_GOVERNOR")
+    state_override = _os.environ.get("CS2KIT_HOME")
+    if gov_override is not None:
+        gov_path = Path(gov_override) if gov_override else None
+    elif state_override and Path(state_override).resolve() != (Path.home() / ".cs2kit").resolve():
+        gov_path = None
+    else:
+        gov_path = Path.home() / ".local" / "bin" / "cs2_governor"
+    if gov_path and gov_path.is_file() and _os.access(gov_path, _os.X_OK):
+        pg = _subprocess.run(["pgrep", "-x", "cs2_governor"], capture_output=True, text=True)
+        pids = [p for p in pg.stdout.split() if p.isdigit()]
+        if pids:
+            out.append(Check("governor", "cs2_governor daemon", PASS, f"running (pid {', '.join(pids)})"))
+        else:
+            out.append(Check(
+                "governor",
+                "cs2_governor daemon",
+                WARN,
+                f"installed at {gov_path} but not running",
+                "cs2kit play starts it automatically, or launch it directly",
+            ))
+    else:
+        out.append(Check("governor", "cs2_governor daemon", SKIP, "not installed (optional)"))
+
+    cache_dir_raw: Optional[str] = None
+    active_file = config.active_path()
+    if active_file.is_file():
+        try:
+            active_data = _json.loads(active_file.read_text())
+            cache_dir_raw = (active_data.get("env") or {}).get("DXMT_SHADER_CACHE_PATH")
+        except (OSError, ValueError):
+            cache_dir_raw = None
+    def _find_shader_cache_db(path: Path) -> Optional[Path]:
+        primary = path / "shaders_320.db"
+        if primary.is_file():
+            return primary
+        if not path.is_dir():
+            return None
+        candidates = sorted(
+            (p for p in path.glob("shaders_*.db") if p.is_file()),
+            key=lambda p: p.stat().st_size,
+            reverse=True,
+        )
+        return candidates[0] if candidates else None
+
+    if cache_dir_raw:
+        cache_dir = Path(_os.path.expanduser(cache_dir_raw.replace("$HOME", str(Path.home()))))
+        db_file = _find_shader_cache_db(cache_dir)
+        if db_file is not None:
+            mb = db_file.stat().st_size / (1024 * 1024)
+            label = "" if db_file.name == "shaders_320.db" else f" ({db_file.name})"
+            out.append(Check("shader-cache", "DXMT shader cache", PASS, f"{mb:.1f} MB{label} at {cache_dir}"))
+        elif cache_dir.is_dir():
+            out.append(Check(
+                "shader-cache",
+                "DXMT shader cache",
+                WARN,
+                f"{cache_dir} exists without shaders_320.db",
+                "Launch CS2 once or migrate /var/folders DXMT shaders_320.db",
+            ))
+        else:
+            out.append(Check(
+                "shader-cache",
+                "DXMT shader cache",
+                WARN,
+                f"missing directory {cache_dir}",
+                f"mkdir -p {cache_dir}",
+            ))
+    else:
+        default_cache = (
+            Path(state_override) if state_override else (Path.home() / ".cs2kit")
+        ) / "shader-cache"
+        db_file = _find_shader_cache_db(default_cache)
+        if db_file is not None:
+            mb = db_file.stat().st_size / (1024 * 1024)
+            label = "" if db_file.name == "shaders_320.db" else f" ({db_file.name})"
+            out.append(Check("shader-cache", "DXMT shader cache", PASS, f"{mb:.1f} MB{label} at {default_cache}"))
+        else:
+            out.append(Check("shader-cache", "DXMT shader cache", SKIP, "DXMT_SHADER_CACHE_PATH not active yet"))
     conflict = bottle.library_conflict(Path(volatile.get("prefix") or wineprefix()))
     if conflict:
         out.append(Check("library-conflict", "Steam library conflict", FAIL,

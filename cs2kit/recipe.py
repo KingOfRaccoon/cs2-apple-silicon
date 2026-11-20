@@ -165,7 +165,14 @@ class Recipe:
         for key in self.env:
             if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
                 problems.append(f"env key {key!r} is not an ASCII shell identifier")
-            elif key not in {"WINEMSYNC", "WINEESYNC", "WINEDEBUG", "WINEDLLOVERRIDES", "MTL_HUD_ENABLED"} and not key.startswith("DXMT_"):
+            elif key not in {
+                "WINEMSYNC",
+                "WINEESYNC",
+                "WINEDEBUG",
+                "WINEDLLOVERRIDES",
+                "MTL_HUD_ENABLED",
+                "ROSETTA_ADVERTISE_AVX",
+            } and not key.startswith("DXMT_"):
                 problems.append(f"env key {key!r} is outside the supported Wine/DXMT configuration surface")
         for opt in self.launch_options:
             if opt in FORBIDDEN_LAUNCH_OPTIONS:
@@ -175,8 +182,22 @@ class Recipe:
             problems.append("env.WINEMSYNC must be 0 or 1")
         if env.get("WINEMSYNC") == "1" and env.get("WINEESYNC") == "1":
             problems.append("WINEMSYNC and WINEESYNC are mutually exclusive - pick one (T-012)")
+        if env.get("ROSETTA_ADVERTISE_AVX") not in ("1", "0", None):
+            problems.append("env.ROSETTA_ADVERTISE_AVX must be 0 or 1")
+        if env.get("DXMT_METALFX_SPATIAL_SWAPCHAIN") not in ("1", "0", None):
+            problems.append("env.DXMT_METALFX_SPATIAL_SWAPCHAIN must be 0 or 1")
+        if env.get("DXMT_SHADER_CACHE") not in ("1", "0", None):
+            problems.append(
+                "env.DXMT_SHADER_CACHE is a 0/1 toggle in DXMT v0.80; "
+                "set directory paths with DXMT_SHADER_CACHE_PATH instead"
+            )
         if self.display.get("hidpi") is True:
             problems.append("display.hidpi must be false - Retina costs roughly 4x (T-009 step 4)")
+        if "gameoverlayrenderer" in (env.get("WINEDLLOVERRIDES") or "").lower():
+            problems.append(
+                "env.WINEDLLOVERRIDES must not disable gameoverlayrenderer - blocking Steam's "
+                "overlay DLL triggers CS2 VAC invalid-signature errors (disable overlay in Steam config)"
+            )
         return problems
 
     def require_valid(self) -> "Recipe":

@@ -9,28 +9,61 @@ env:
   WINEMSYNC: 1
   WINEESYNC: 0
   WINEDEBUG: "-all"
+  WINEDLLOVERRIDES: "winegstreamer=;winedbg.exe="
   MTL_HUD_ENABLED: 0
+  DXMT_CONFIG: "dxgi.forceSDR=true;d3d11.preferredMaxFrameRate=0"
+  DXMT_LOG_LEVEL: "none"
+  DXMT_SHADER_CACHE: 1
+  DXMT_SHADER_CACHE_PATH: "$HOME/.cs2kit/shader-cache"
 
 game:
   launch_options:
     - -novid
     - -nojoy
     - -console
-    - -high
 
 display:
   width: 1280
   height: 960
   hidpi: false
   fullscreen: 1
+  coop_fullscreen: 0
+  refresh_hz: 144
   aspect: "4:3 stretched"
 
 cvars:
-  m_rawinput: 1
   fps_max: 0
+  fps_max_ui: 144
+  fps_max_tools: 60
+  rate: 786432
   cl_interp_ratio: 1
+  cl_cq_min_queue: -1
+  cl_net_buffer_ticks: 1
   engine_no_focus_sleep: 0
+  r_low_latency: 0
+  engine_low_latency_sleep_after_client_tick: 0
+  r_texture_stream_max_resolution: 512
+  r_csgo_mboit_force_mixed_resolution: 1
   r_drawtracers_firstperson: 0
+  r_show_build_info: 0
+  r_player_visibility_mode: 1
+  cl_particle_fallback_base: 10
+  cl_particle_fallback_multiplier: "2.5"
+  cl_particle_sim_fallback_threshold_ms: "1.5"
+  cl_particle_sim_fallback_base_multiplier: 10
+  cl_predict_body_shot_fx: 0
+  cl_predict_head_shot_fx: 0
+  cl_predict_kill_ragdolls: 0
+  cl_ragdoll_limit: 0
+  func_break_max_pieces: 2
+  cl_allow_animated_avatars: 0
+  cl_teamcounter_playercount_instead_of_avatars: 1
+  cl_hud_radar_blur_background: 0
+  snd_mixahead: "0.025"
+  snd_mix_async: 1
+  snd_spatialize_lerp: 0
+  snd_steamaudio_enable_perspective_correction: 0
+  snd_headphone_eq: 0
 
 provenance:
   resolution: "T-014 sweep"

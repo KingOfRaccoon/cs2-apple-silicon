@@ -39,7 +39,9 @@ def test_desired_registry_sets_windows_versions_and_no_dxmt_overrides(sandbox):
     flat = {(k.split("Wine")[-1], n): v for k, n, v in triples}
     assert flat[("", "Version")] == "win10"
     assert flat[(r"\AppDefaults\cs2.exe", "Version")] == "win8"
-    assert not [key for key in flat if "DllOverrides" in key[0]]
+    assert not [key for key in flat if key[0] == r"\DllOverrides" or key[1] in ("d3d11", "dxgi", "d3d10core")]
+    assert flat[(r"\AppDefaults\steam.exe\DllOverrides", "winecoreaudio.drv")] == ""
+    assert flat[(r"\AppDefaults\steamwebhelper.exe\DllOverrides", "winecoreaudio.drv")] == "builtin"
 
 
 def test_create_writes_state_and_registry(sandbox):
@@ -77,6 +79,17 @@ def test_diff_finds_drift_and_repair_fixes_it(sandbox):
 
     result = bottle.repair(recipe, sandbox.prefix, runner)
     assert result["fixed"] == [r"Wine\AppDefaults\cs2.exe\Version"]
+    assert bottle.diff(recipe, sandbox.prefix, runner) == {}
+
+    del runner.registry[(bottle.WINE_KEY + r"\AppDefaults\steam.exe\DllOverrides", "winecoreaudio.drv")]
+    missing_drift = bottle.diff(recipe, sandbox.prefix, runner)
+    assert r"Wine\AppDefaults\steam.exe\DllOverrides\winecoreaudio.drv" in missing_drift
+    assert missing_drift[r"Wine\AppDefaults\steam.exe\DllOverrides\winecoreaudio.drv"] == {
+        "expected": "",
+        "actual": None,
+    }
+    repair_missing = bottle.repair(recipe, sandbox.prefix, runner)
+    assert repair_missing["fixed"] == [r"Wine\AppDefaults\steam.exe\DllOverrides\winecoreaudio.drv"]
     assert bottle.diff(recipe, sandbox.prefix, runner) == {}
 
 
@@ -265,3 +278,248 @@ def test_migrate_moves_the_game_and_its_manifest_out(sandbox, monkeypatch, tmp_p
     assert not (sandbox.steam / "steamapps" / "appmanifest_730.acf").exists()
     # idempotent: a second run finds nothing to do
     assert bottle.migrate_macos_install()["moved"] == []
+
+
+def test_library_conflict_flags_crossover_symlink_and_allows_real_dir(sandbox, tmp_path):
+    steam_dir = sandbox.prefix / "drive_c" / "Program Files (x86)" / "Steam"
+    steam_dir.mkdir(parents=True)
+    cx_target = tmp_path / "CrossOver" / "Bottles" / "Counter-Strike 2" / "drive_c" / "Program Files (x86)" / "Steam" / "steamapps"
+    cx_target.mkdir(parents=True)
+    link = steam_dir / "steamapps"
+    link.symlink_to(cx_target)
+    assert bottle.library_conflict(sandbox.prefix) == str(cx_target.resolve())
+
+    link.unlink()
+    link.mkdir()
+    assert bottle.library_conflict(sandbox.prefix) is None
+
+
+def test_create_binds_explicit_wine_and_places_builtin_dxmt_before_wineboot(sandbox, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from cs2kit.util import Proc, write_json
+
+    old_wine = fake_wine(tmp_path / "old-wine")
+    (old_wine / "bin" / "wine").write_text("#!/bin/sh\nexit 1\n")
+    write_json(bottle.state_file(sandbox.prefix), {"wine_root": str(old_wine)})
+
+    new_wine = fake_wine(tmp_path / "new-wine")
+    (new_wine / "bin" / "wine").write_text("#!/bin/sh\nexit 0\n")
+    dxmt = fake_release(tmp_path)
+
+    observed = []
+
+    def fake_run(cmd, timeout=180.0, env=None):
+        dxmt_placed = (new_wine / "lib" / "wine" / "x86_64-windows" / "d3d11.dll").is_file()
+        observed.append((cmd[0], cmd[1:], dxmt_placed))
+        if cmd[1:3] == ["wineboot", "--init"]:
+            # Simulate wineboot writing a stock file into system32 before post-boot copy.
+            sys32 = sandbox.prefix / "drive_c" / "windows" / "system32"
+            sys32.mkdir(parents=True, exist_ok=True)
+            (sys32 / "winemetal.dll").write_bytes(b"stock-wine")
+        return Proc(0, "", "")
+
+    monkeypatch.setattr(bottle, "run", fake_run)
+    res = bottle.create(rec(sandbox), prefix=sandbox.prefix, dxmt_source=dxmt, wine=new_wine)
+
+    assert observed[0][0] == str(new_wine / "bin" / "wine")
+    assert observed[0][1] == ["wineboot", "--init"]
+    assert observed[0][2] is True
+    assert Path(res["state"]["wine_root"]) == new_wine
+    assert (sandbox.prefix / "drive_c" / "windows" / "system32" / "winemetal.dll").read_bytes() == b"dll64"
+
+
+def test_wine_runtime_env_prefers_lib64_and_create_disables_services(sandbox, tmp_path):
+    wine = fake_wine(tmp_path / "wine11")
+    (wine / "lib64").mkdir()
+    runtime = bottle.wine_runtime_env(wine, "/usr/bin")
+    assert runtime["DYLD_FALLBACK_LIBRARY_PATH"] == f"{wine / 'lib64'}:{wine / 'lib'}"
+    assert runtime["WINELOADER"] == str(wine / "bin" / "wine")
+    assert runtime["WINESERVER"] == str(wine / "bin" / "wineserver")
+    assert runtime["WINEDLLPATH"] == str(wine / "lib" / "wine")
+
+    runner = FakeRunner(sandbox.prefix)
+    bottle.create(rec(sandbox), prefix=sandbox.prefix, runner=runner)
+    for svc in bottle.DISABLED_SERVICES:
+        assert runner.registry[(f"{bottle.SERVICES_KEY}\\{svc}", "Start")] == "4"
+    assert runner.registry[(bottle.STEAM_VALVE_KEY, "GPUAccelWebViewsV3")] == "0"
+
+
+def test_detect_dxmt_version_reads_embedded_tag_and_falls_back(sandbox, tmp_path):
+    tagged = tmp_path / "dxmt-v080"
+    (tagged / "x86_64-windows").mkdir(parents=True)
+    (tagged / "x86_64-windows" / "d3d11.dll").write_bytes(b"prefix\x00DXMT D3D\x00v0.80\x00suffix")
+    assert bottle.detect_dxmt_version(tagged) == "v0.80"
+
+    nightly = tmp_path / "dxmt-main"
+    (nightly / "x86_64-windows").mkdir(parents=True)
+    (nightly / "x86_64-windows" / "d3d11.dll").write_bytes(b"prefix\x00DXMT D3D\x000df86108\x00suffix")
+    assert bottle.detect_dxmt_version(nightly) == "main-0df86108"
+
+    clang_lto = tmp_path / "dxmt-clang-lto"
+    (clang_lto / "x86_64-windows").mkdir(parents=True)
+    (clang_lto / "x86_64-windows" / "d3d11.dll").write_bytes(b"prefix\x00DXMT D3D\x00 FL_\x00 \x000df8610\x00suffix")
+    assert bottle.detect_dxmt_version(clang_lto) == "main-0df8610"
+
+    fallback = fake_release(tmp_path)
+    assert bottle.detect_dxmt_version(fallback) is None
+    res = bottle.create(
+        rec(sandbox), prefix=sandbox.prefix, dxmt_source=fallback,
+        wine=fake_wine(tmp_path), runner=FakeRunner(sandbox.prefix),
+    )
+    assert res["state"]["dxmt_version"] == "v0.80"
+
+
+def test_ensure_wine_game_bundle_builds_unmodified_loader_and_updates_wineloader(sandbox, tmp_path):
+    from pathlib import Path
+
+    wine = fake_wine(tmp_path / "wine-game")
+    (wine / "lib" / "wine" / "x86_64-unix").mkdir(parents=True, exist_ok=True)
+    (wine / "lib64").mkdir(exist_ok=True)
+    (wine / "share" / "wine").mkdir(parents=True, exist_ok=True)
+    raw_bytes = b"SIGNED_WINE_LOADER_BYTES"
+    (wine / "bin" / "wine").write_bytes(raw_bytes)
+
+    assert bottle.wine_loader_bin(wine) == wine / "bin" / "wine"
+    bundled = bottle.ensure_wine_game_bundle(wine)
+    assert bundled == wine / "CS2KitWine.app" / "Contents" / "MacOS" / "wine"
+    assert bundled.is_file()
+    assert bundled.read_bytes() == raw_bytes
+
+    plist = (wine / "CS2KitWine.app" / "Contents" / "Info.plist").read_text()
+    assert "<key>LSSupportsGameMode</key><true/>" in plist
+    assert "<key>GCSupportsGameMode</key><true/>" in plist
+    assert "NSMicrophoneUsageDescription" in plist
+    assert "LSUIElement" not in plist
+
+    contents = wine / "CS2KitWine.app" / "Contents"
+    assert (contents / "lib").is_symlink() and (contents / "lib").readlink() == Path("..") / ".." / "lib"
+    assert (contents / "lib64").is_symlink() and (contents / "lib64").readlink() == Path("..") / ".." / "lib64"
+    assert (contents / "share").is_symlink() and (contents / "share").readlink() == Path("..") / ".." / "share"
+    assert bottle.wine_loader_bin(wine) == bundled
+    assert bottle.wine_runtime_env(wine)["WINELOADER"] == str(bundled)
+    assert bottle._wine_root_from_binary(bundled) == wine
+
+
+def test_builtin_install_syncs_stale_system32_graphics_dlls(sandbox, tmp_path):
+    source, wine = fake_release(tmp_path), fake_wine(tmp_path)
+    system32 = sandbox.prefix / "drive_c" / "windows" / "system32"
+    syswow64 = sandbox.prefix / "drive_c" / "windows" / "syswow64"
+    system32.mkdir(parents=True, exist_ok=True)
+    syswow64.mkdir(parents=True, exist_ok=True)
+    for name in ("d3d11.dll", "dxgi.dll", "d3d10core.dll"):
+        (system32 / name).write_bytes(b"OLD-V080-DLL")
+    (syswow64 / "d3d11.dll").write_bytes(b"OLD-V080-DLL32")
+
+    copied = bottle.install_dxmt(rec(sandbox), source, sandbox.prefix, wine=wine)
+    assert len(copied) == 10
+    assert (system32 / "winemetal.dll").read_bytes() == b"dll64"
+    for name in ("d3d11.dll", "dxgi.dll", "d3d10core.dll"):
+        assert (system32 / name).read_bytes() == b"dll64"
+    assert (syswow64 / "d3d11.dll").read_bytes() == b"dll32"
+
+    # On an already-booted prefix, missing DXMT DLLs in system32/syswow64 are also restored.
+    (sandbox.prefix / "system.reg").write_text("WINE REGISTRY")
+    (system32 / "d3d11.dll").unlink()
+    assert not (syswow64 / "dxgi.dll").exists()
+    bottle.install_dxmt(rec(sandbox), source, sandbox.prefix, wine=wine)
+    assert (system32 / "d3d11.dll").read_bytes() == b"dll64"
+    assert (syswow64 / "dxgi.dll").read_bytes() == b"dll32"
+
+
+def test_patch_adhoc_wine_info_plist_updates_adhoc_and_skips_hardened(tmp_path, monkeypatch):
+    import struct
+    from cs2kit.util import Proc
+
+    def make_macho(plist_bytes: bytes, slot_size: int = 960) -> bytes:
+        assert len(plist_bytes) <= slot_size
+        foff = 32 + 72 + 80
+        seg = bytearray(72)
+        struct.pack_into("<II16s", seg, 0, 0x19, 72 + 80, b"__TEXT")
+        struct.pack_into("<I", seg, 64, 1)
+        sect = bytearray(80)
+        struct.pack_into("<16s16sQQI", sect, 0, b"__info_plist", b"__TEXT", 0x100000000 + foff, slot_size, foff)
+        hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x01000007, 3, 2, 1, 72 + 80, 0, 0)
+        return hdr + bytes(seg) + bytes(sect) + plist_bytes.ljust(slot_size, b"\n")
+
+    wine = fake_wine(tmp_path / "wine-adhoc")
+    (wine / "lib" / "wine" / "x86_64-unix").mkdir(parents=True, exist_ok=True)
+    raw = make_macho(b"<plist><dict><key>CFBundleIdentifier</key><string>org.winehq.wine</string>"
+                     b"<key>LSUIElement</key><string>1</string></dict></plist>")
+    (wine / "bin" / "wine").write_bytes(raw)
+
+    calls = []
+
+    def fake_run(cmd, timeout=10, **_kw):
+        calls.append(cmd)
+        if cmd[1:2] == ["-dv"]:
+            return Proc(0, "", "Signature=adhoc\nTeamIdentifier=not set\nflags=0x2(adhoc)\n")
+        return Proc(0, "", "")
+
+    monkeypatch.setattr(bottle, "which", lambda name: "/usr/bin/codesign" if name == "codesign" else None)
+    monkeypatch.setattr(bottle, "run", fake_run)
+    bundled = bottle.ensure_wine_game_bundle(wine)
+    patched = bundled.read_bytes()
+    assert len(patched) == len(raw)
+    assert b"LSUIElement" not in patched
+    assert b"org.cs2kit.winehost" in patched
+    assert b"LSSupportsGameMode" in patched
+    assert any(c[:3] == ["/usr/bin/codesign", "--force", "--sign"] for c in calls)
+
+    # Hardened Runtime / TeamID binary must never be modified or re-signed.
+    calls.clear()
+    hardened = fake_wine(tmp_path / "wine-hardened")
+    (hardened / "lib" / "wine" / "x86_64-unix").mkdir(parents=True, exist_ok=True)
+    (hardened / "bin" / "wine").write_bytes(raw)
+
+    def fake_run_hardened(cmd, timeout=10, **_kw):
+        calls.append(cmd)
+        return Proc(0, "", "flags=0x10000(runtime)\nTeamIdentifier=9C6B7X7Z8E\n")
+
+    monkeypatch.setattr(bottle, "run", fake_run_hardened)
+    bundled_h = bottle.ensure_wine_game_bundle(hardened)
+    assert bundled_h.read_bytes() == raw
+    assert not any(c[:3] == ["/usr/bin/codesign", "--force", "--sign"] for c in calls)
+
+
+def test_ensure_wine_game_bundle_uses_adhoc_preloader_when_bin_lacks_plist(tmp_path, monkeypatch):
+    import struct
+    from cs2kit.util import Proc
+
+    def make_macho(plist_bytes: bytes, slot_size: int = 960) -> bytes:
+        foff = 32 + 72 + 80
+        seg = bytearray(72)
+        struct.pack_into("<II16s", seg, 0, 0x19, 72 + 80, b"__TEXT")
+        struct.pack_into("<I", seg, 64, 1)
+        sect = bytearray(80)
+        struct.pack_into("<16s16sQQI", sect, 0, b"__info_plist", b"__TEXT", 0x100000000 + foff, slot_size, foff)
+        hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x01000007, 3, 2, 1, 72 + 80, 0, 0)
+        return hdr + bytes(seg) + bytes(sect) + plist_bytes.ljust(slot_size, b"\n")
+
+    wine = fake_wine(tmp_path / "wine11-l2")
+    unix_dir = wine / "lib" / "wine" / "x86_64-unix"
+    unix_dir.mkdir(parents=True, exist_ok=True)
+    # bin/wine is tools/wine/wine (no embedded __info_plist), preloader lives in x86_64-unix/wine
+    (wine / "bin" / "wine").write_bytes(b"wrapper-no-plist")
+    preloader_raw = make_macho(b"<plist><dict><key>CFBundleIdentifier</key><string>org.winehq.wine</string>"
+                               b"<key>LSUIElement</key><string>1</string></dict></plist>")
+    (unix_dir / "wine").write_bytes(preloader_raw)
+    (unix_dir / "ntdll.so").write_bytes(b"ntdll")
+
+    monkeypatch.setattr(bottle, "which", lambda name: "/usr/bin/codesign" if name == "codesign" else None)
+    monkeypatch.setattr(
+        bottle,
+        "run",
+        lambda cmd, timeout=10, **_kw: Proc(0, "", "Signature=adhoc\nflags=0x2(adhoc)\n")
+        if cmd[1:2] == ["-dv"]
+        else Proc(0, "", ""),
+    )
+
+    bundled = bottle.ensure_wine_game_bundle(wine)
+    assert bundled is not None
+    assert b"org.cs2kit.winehost" in bundled.read_bytes()
+    assert b"LSUIElement" not in bundled.read_bytes()
+    ntdll_link = bundled.parent / "ntdll.so"
+    assert ntdll_link.is_symlink()
+    assert str(ntdll_link.readlink()) == "../../../lib/wine/x86_64-unix/ntdll.so"
+

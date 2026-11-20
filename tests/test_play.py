@@ -259,3 +259,192 @@ def test_game_running_sees_the_windows_path_steam_uses(monkeypatch):
         0, "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Counter-Strike Global "
            "Offensive\\game\\bin\\win64\\cs2.exe -novid", ""))
     assert play.game_running() is True
+
+
+def test_gui_direct_launch_is_rejected_before_exec(sandbox, cs2_tree, monkeypatch, capsys):
+    make_bottle(sandbox)
+    integrity.create_baseline()
+    forbid_play_side_effects(monkeypatch)
+    code = play.cmd_play(args(print_only=False, gui=True, direct=True))
+    assert code != EXIT_OK
+    assert "--direct cannot be used with --gui" in capsys.readouterr().out
+
+
+def test_steam_ready_honors_min_offset_and_log_rotation(sandbox, monkeypatch):
+    log = sandbox.prefix / "drive_c" / "Program Files (x86)" / "Steam" / "logs" / "connection_log.txt"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("[2026-11-14] Logged On\n")
+    offset = log.stat().st_size
+
+    ticks = iter([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    monkeypatch.setattr(play.time, "time", lambda: next(ticks, 1.0))
+    monkeypatch.setattr(play.time, "sleep", lambda _s: None)
+
+    assert play.steam_ready(sandbox.prefix, timeout=0.05, min_offset=offset) is False
+
+    with open(log, "a") as handle:
+        handle.write("[2026-11-15] Logged On\n")
+    assert play.steam_ready(sandbox.prefix, timeout=0.05, min_offset=offset) is True
+
+    # Log rotation / truncation smaller than min_offset resets to 0
+    log.write_text("[2026-11-15] Logged On\n")
+    assert play.steam_ready(sandbox.prefix, timeout=0.05, min_offset=offset + 500) is True
+
+
+def test_play_strips_host_python_and_exports_wine_loader_vars(sandbox, cs2_tree, tmp_path, monkeypatch):
+    from cs2kit import bottle
+    from cs2kit.util import write_json
+
+    make_bottle(sandbox)
+    integrity.create_baseline()
+    wine_root = tmp_path / "cx-wine"
+    for abi in ("x86_64-unix", "x86_64-windows", "i386-windows"):
+        (wine_root / "lib" / "wine" / abi).mkdir(parents=True)
+    (wine_root / "lib64").mkdir()
+    (wine_root / "bin").mkdir()
+    (wine_root / "bin" / "wine").write_text("#!/bin/sh\n")
+    write_json(bottle.state_file(sandbox.prefix), {"wine_root": str(wine_root)})
+
+    plan = play.build(sandbox.prefix)
+    assert plan["env"]["WINELOADER"] == str(wine_root / "bin" / "wine")
+    assert plan["env"]["WINESERVER"] == str(wine_root / "bin" / "wineserver")
+    assert plan["env"]["DYLD_FALLBACK_LIBRARY_PATH"] == f"{wine_root / 'lib64'}:{wine_root / 'lib'}"
+    assert plan["env"]["WINEDLLPATH"] == str(wine_root / "lib" / "wine")
+
+    captured = {}
+
+    def fake_execve(path, argv, env):
+        captured["path"] = path
+        captured["argv"] = argv
+        captured["env"] = env
+        raise RuntimeError("execve-reached")
+
+    monkeypatch.setenv("PYTHONPATH", "/host/python/site-packages")
+    monkeypatch.setenv("PYTHONHOME", "/host/python")
+    monkeypatch.setattr(play, "game_running", lambda: False)
+    monkeypatch.setattr(play, "steam_running", lambda: True)
+    monkeypatch.setattr(play, "ensure_governor", lambda: None)
+    monkeypatch.setattr(play.os, "chdir", lambda _p: None)
+    monkeypatch.setattr(play.os, "execve", fake_execve)
+
+    with pytest.raises(RuntimeError, match="execve-reached"):
+        play.cmd_play(args(print_only=False, direct=True))
+
+    assert "PYTHONPATH" not in captured["env"]
+    assert "PYTHONHOME" not in captured["env"]
+
+
+def test_start_steam_clears_tcpip_domain_before_popen(tmp_path, monkeypatch):
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    (prefix / "system.reg").write_text("WINE REGISTRY Version 2\n")
+    client = prefix / "drive_c" / "Program Files (x86)" / "Steam" / "steam.exe"
+    client.parent.mkdir(parents=True)
+    client.write_text("")
+
+    events = []
+
+    def fake_run(cmd, **kwargs):
+        events.append(("run", list(cmd), kwargs.get("stdout"), kwargs.get("stderr")))
+        return None
+
+    def fake_popen(cmd, **kwargs):
+        events.append(("popen", list(cmd)))
+        return None
+
+    monkeypatch.setattr(play, "clean_stale_steam", lambda: events.append(("clean",)))
+    monkeypatch.setattr(play.subprocess, "run", fake_run)
+    monkeypatch.setattr(play.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(play, "steam_running", lambda: True)
+    monkeypatch.setattr(play.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(play.bottle, "wine_root", lambda **kwargs: None)
+    monkeypatch.setattr(
+        play,
+        "which",
+        lambda name: "/opt/wine/bin/wineserver" if name == "wineserver" else "/opt/wine/bin/wine",
+    )
+
+    play._start_steam(prefix, client, env={"WINEPREFIX": str(prefix), "WINEMSYNC": "1"})
+
+    assert events[0] == ("clean",)
+    assert events[1] == ("run", ["/opt/wine/bin/wineserver", "-p20"], play.subprocess.DEVNULL, play.subprocess.DEVNULL)
+    assert events[2] == ("run", ["/opt/wine/bin/wine", "wineboot", "--init"], play.subprocess.DEVNULL, play.subprocess.DEVNULL)
+    assert events[3] == (
+        "run",
+        [
+            "/opt/wine/bin/wine",
+            "reg",
+            "add",
+            r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\Tcpip\Parameters",
+            "/v",
+            "Domain",
+            "/t",
+            "REG_SZ",
+            "/d",
+            "",
+            "/f",
+        ],
+        play.subprocess.DEVNULL,
+        play.subprocess.DEVNULL,
+    )
+    assert events[4][0] == "popen"
+    assert str(client) in events[4][1]
+
+
+def test_start_steam_domain_clear_timeout_is_nonfatal(tmp_path, monkeypatch):
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    (prefix / "system.reg").write_text("WINE REGISTRY Version 2\n")
+    client = prefix / "drive_c" / "Program Files (x86)" / "Steam" / "steam.exe"
+    client.parent.mkdir(parents=True)
+    client.write_text("")
+
+    popen_calls = []
+
+    def fake_run(cmd, **kwargs):
+        raise play.subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 20.0))
+
+    monkeypatch.setattr(play, "clean_stale_steam", lambda: None)
+    monkeypatch.setattr(play.subprocess, "run", fake_run)
+    monkeypatch.setattr(play.subprocess, "Popen", lambda cmd, **kw: popen_calls.append(list(cmd)))
+    monkeypatch.setattr(play, "steam_running", lambda: True)
+    monkeypatch.setattr(play.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(play.bottle, "wine_root", lambda **kwargs: None)
+    monkeypatch.setattr(play, "which", lambda _name: "/opt/wine/bin/wine")
+
+    play._start_steam(prefix, client, env={"WINEPREFIX": str(prefix), "WINEMSYNC": "1"})
+
+    assert len(popen_calls) == 1
+    assert str(client) in popen_calls[0]
+
+
+def test_start_steam_skips_domain_clear_for_crossover(tmp_path, monkeypatch):
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    (prefix / "system.reg").write_text("WINE REGISTRY Version 2\n")
+    client = prefix / "drive_c" / "Program Files (x86)" / "Steam" / "steam.exe"
+    client.parent.mkdir(parents=True)
+    client.write_text("")
+    cx_root = tmp_path / "crossover-26" / "wswine.bundle"
+    (cx_root / "bin").mkdir(parents=True)
+    (cx_root / "bin" / "wine").write_text("")
+
+    clear_calls = []
+    popen_calls = []
+
+    monkeypatch.setattr(play, "clean_stale_steam", lambda: None)
+    monkeypatch.setattr(play, "_clear_wine_tcpip_domain", lambda *a: clear_calls.append(a))
+    monkeypatch.setattr(play.subprocess, "Popen", lambda cmd, **kw: popen_calls.append(list(cmd)))
+    monkeypatch.setattr(play, "steam_running", lambda: True)
+    monkeypatch.setattr(play.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(play.bottle, "wine_root", lambda **kwargs: cx_root)
+
+    play._start_steam(prefix, client, env={"WINEPREFIX": str(prefix), "WINEMSYNC": "1"})
+
+    assert clear_calls == []
+    assert len(popen_calls) == 1
+
+
+def test_steam_bg_flags_do_not_skip_verification():
+    forbidden = {"-noverifyfiles", "-nobootstrapupdate", "-skipinitialbootstrap", "-norepairfiles", "-silent"}
+    assert not (forbidden & set(play.STEAM_BG_FLAGS))

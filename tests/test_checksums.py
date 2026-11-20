@@ -15,8 +15,14 @@ ROOT = Path(__file__).resolve().parent.parent
 KNOWN_DIGESTS = {
     "9da7ee0cbf386522f3a9906943726d9c3c125dbbd9ab120e3cde80e88d6091b2":
         "WS12WineSikarugir10.0_6.tar.xz - the engine of record",
+    "2a6bcf2a3bf13cddf825599b6bc1e3659cbf71e1282c6d77141a92f6ac8d4c68":
+        "WS12WineSikarugir10.0_8.tar.xz - Sikarugir Wine 10.0_8 candidate",
+    "67e29fb3d74f363af39c69ba11f9b13a79812c5db07cf4748672658e4a200a0e":
+        "WS12WineSikarugir11.0_1.tar.xz - Sikarugir Wine 11.0_1 candidate",
     "9fa15479e7ff6abd99c1d07be285fb95f41fc6991586502427152b1f7d6ccb8a":
         "Template-1.0.11.tar.xz - the wrapper whose dylibs the engine needs",
+    "dd0778f7b553d63df9b0f4e2cda3f3c6c005aabb75588c84d604afe80cdedbb9":
+        "Template-1.0.27.tar.xz - wrapper dylibs for Sikarugir Wine 11.0_1",
     "8f260e36b5739e68f3bad613381441385c4dc7b85b78ba8de653d5a6a264529d":
         "dxmt-v0.80-builtin.tar.gz",
     "a8c50d0e14fb7982a21506287e1e41e1990fe77c74fa2a32da7dbcf7b21de1e2":

@@ -37,9 +37,13 @@ LAUNCHER = r'''#!/bin/bash
 set -uo pipefail
 export CS2KIT_REPO={repo}
 export WINEPREFIX={prefix}
-LOG="$HOME/CS2/cs2kit-app.log"
-mkdir -p "$(dirname "$LOG")"
-"$CS2KIT_REPO/bin/cs2kit" play --profile {profile} --gui --detach >>"$LOG" 2>&1
+if [ "${{CS2KIT_DEBUG_LOG:-0}}" = "1" ]; then
+  LOG="$HOME/CS2/cs2kit-app.log"
+  mkdir -p "$(dirname "$LOG")"
+  "$CS2KIT_REPO/bin/cs2kit" play --profile {profile} --gui --detach --debug-log >>"$LOG" 2>&1
+else
+  "$CS2KIT_REPO/bin/cs2kit" play --profile {profile} --gui --detach >/dev/null 2>&1
+fi
 exit 0
 '''
 
@@ -58,6 +62,9 @@ PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppSleepDisabled</key><true/>
+  <key>LSSupportsGameMode</key><true/>
+  <key>GCSupportsGameMode</key><true/>
 </dict>
 </plist>
 '''
@@ -165,7 +172,7 @@ def build_app(dest: Path, wine_root: Path, prefix: Optional[Path] = None,
 def cmd_create(args) -> int:
     from cs2kit import bottle
 
-    wine_root = Path(args.wine_root) if args.wine_root else bottle.wine_root()
+    wine_root = Path(args.wine_root) if args.wine_root else bottle.wine_root(prefix=args.prefix)
     if not wine_root:
         return emit_error("app create",
                           "cannot locate the Wine installation - pass --wine-root or run "
