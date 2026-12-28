@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
+import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from cs2kit import probe, recipe as recipe_mod
 from cs2kit.util import (EXIT_OK, PASS, WARN, Check, emit_error,
@@ -94,31 +96,144 @@ def render_cfg(rec: recipe_mod.Recipe) -> str:
     return "\n".join(lines) + "\n"
 
 
-#: Where CS2 actually reads its video settings from under Wine is UNCONFIRMED:
-#: the black-screen workaround is documented as "write CS2Video.txt", but CS2 may
-#: instead read the per-account copy under Steam's userdata tree. We write the
-#: install-tree path, say so out loud, and let --video-path override it until
-#: someone confirms on hardware (docs/reference/first-launch.md).
+#: Retained only for the legacy fallback when no per-account file exists.
+#: The existing userdata cs2_video.txt was confirmed on the recovery machine
+#: (docs/reference/macos-launch-recovery.md).
 VIDEO_TXT_CAVEAT = ("the authoritative CS2Video.txt location under Wine is UNCONFIRMED; "
                     "if the black screen persists, copy this file next to the per-account "
                     "video settings in Steam's userdata tree and report which one worked")
 
 
 def _extract_gpu_ids(text: str) -> tuple[str, str]:
-    import re
     vendor = re.search(r'"VendorID"\s+"([^"]+)"', text)
     device = re.search(r'"DeviceID"\s+"([^"]+)"', text)
     return (vendor.group(1) if vendor else "4203", device.group(1) if device else "0")
 
 
-def _write_preserving_readonly(target: Path, content: str, readonly: bool = False) -> None:
-    import os
+def _backup_once(target: Path) -> None:
+    if target.is_file():
+        backup = target.with_name(target.name + ".cs2kit-backup")
+        if not backup.exists():
+            shutil.copy2(target, backup)
+
+
+def _write_preserving_readonly(target: Path, content: str, readonly: Optional[bool] = None) -> None:
     orig_mode = target.stat().st_mode if target.exists() else None
     if target.exists() and orig_mode is not None and not (orig_mode & 0o200):
         os.chmod(target, orig_mode | 0o200)
-    target.write_text(content)
-    if readonly or (orig_mode is not None and not (orig_mode & 0o200)):
+    with target.open("w", encoding="utf-8", newline="") as handle:
+        handle.write(content)
+    if readonly is True or (readonly is None and orig_mode is not None and not (orig_mode & 0o200)):
         os.chmod(target, 0o444)
+    elif readonly is False and target.exists():
+        os.chmod(target, 0o644)
+
+
+def account_video_path() -> Optional[Path]:
+    """Use the existing account config; never guess between multiple accounts."""
+    from cs2kit.launch import steam_exe
+
+    client = steam_exe(wineprefix())
+    if client is None:
+        return None
+    candidates = sorted((client.parent / "userdata").glob("*/730/local/cfg/cs2_video.txt"))
+    real_accounts = [p for p in candidates if p.parents[3].name != "0"]
+    selected = real_accounts or candidates
+    if len(selected) > 1:
+        raise recipe_mod.RecipeError(
+            "multiple Steam accounts have video settings; pass --video-path with the "
+            "account's userdata/<account>/730/local/cfg/cs2_video.txt")
+    return selected[0] if selected else None
+
+
+VIDEO_FORMAT_ERROR = "invalid video settings: expected one complete KeyValues block"
+
+
+def _video_tokens(text: str) -> List[Tuple[str, int, int]]:
+    """Keep source spans while skipping whitespace and KeyValues comments."""
+    ignored = re.compile(r'\s+|//[^\r\n]*|/\*.*?\*/', re.S)
+    token = re.compile(r'"(?:\\.|[^"\\])*"|[{}]|[^\s{}"]+', re.S)
+    tokens = []
+    pos = 1 if text.startswith("\ufeff") else 0
+    while pos < len(text):
+        skip = ignored.match(text, pos)
+        if skip:
+            pos = skip.end()
+            continue
+        match = token.match(text, pos)
+        if match is None or text.startswith("/*", pos):
+            raise recipe_mod.RecipeError(VIDEO_FORMAT_ERROR)
+        tokens.append((match.group(), pos, match.end()))
+        pos = match.end()
+    return tokens
+
+
+def _video_pair(tokens, index):
+    raw, _, _ = tokens[index]
+    if raw == "{" or index + 1 >= len(tokens) or tokens[index + 1][0] == "}":
+        raise recipe_mod.RecipeError(VIDEO_FORMAT_ERROR)
+    return raw, tokens[index + 1]
+
+
+def _video_block(tokens, index, depth=1):
+    # Bound recursion even for malformed, user-supplied --video-path files.
+    if depth > 64:
+        raise recipe_mod.RecipeError(VIDEO_FORMAT_ERROR)
+    fields: Dict[str, List[Tuple[int, int]]] = {}
+    while index < len(tokens):
+        if tokens[index][0] == "}":
+            return fields, index
+        raw, (value, start, end) = _video_pair(tokens, index)
+        index += 2
+        if value == "{":
+            _, closing = _video_block(tokens, index, depth + 1)
+            index = closing + 1
+        elif depth == 1:
+            key = raw[1:-1] if raw.startswith('"') else raw
+            fields.setdefault(key.lower(), []).append((start, end))
+    raise recipe_mod.RecipeError(VIDEO_FORMAT_ERROR)
+
+
+def _video_fields(text: str) -> Tuple[Dict[str, List[Tuple[int, int]]], int]:
+    """Validate one root; only its scalar display fields are eligible for edits."""
+    tokens = _video_tokens(text)
+    if len(tokens) < 3 or tokens[0][0] in ("{", "}") or tokens[1][0] != "{":
+        raise recipe_mod.RecipeError(VIDEO_FORMAT_ERROR)
+    fields, closing = _video_block(tokens, 2)
+    if closing != len(tokens) - 1:
+        raise recipe_mod.RecipeError(VIDEO_FORMAT_ERROR)
+    return fields, tokens[closing][1]
+
+
+def update_video_txt(rec: recipe_mod.Recipe, existing: str) -> str:
+    """Preserve quality settings while repairing display settings (T-009)."""
+    settings = {
+        "setting.defaultres": rec.display.get("width", 1920),
+        "setting.defaultresheight": rec.display.get("height", 1080),
+        "setting.fullscreen": rec.display.get("fullscreen", 0),
+        "setting.coop_fullscreen": 0,
+        "setting.nowindowborder": 0,
+    }
+    if not rec.display.get("fullscreen", 0):
+        # Exclusive refresh rates and borderless state can survive a monitor
+        # change. In windowed recovery, let the desktop choose its refresh rate.
+        settings.update({"setting.refreshrate_numerator": 0,
+                         "setting.refreshrate_denominator": 0})
+    fields, closing = _video_fields(existing)
+    changes = []
+    missing = []
+    for key, value in settings.items():
+        if key in fields:
+            changes.extend((start, end, f'"{value}"') for start, end in fields[key])
+        else:
+            missing.append(f'\t"{key}"\t\t"{value}"')
+    if missing:
+        newline = "\r\n" if "\r\n" in existing else "\n"
+        lead = "" if existing[:closing].endswith(("\r", "\n")) else newline
+        changes.append((closing, closing, lead + newline.join(missing) + newline))
+    for start, end, value in sorted(changes, reverse=True):
+        existing = existing[:start] + value + existing[end:]
+    return existing
 
 
 def userdata_video_targets(cfg_dir: Optional[Path] = None) -> List[Path]:
@@ -176,6 +291,7 @@ def _ensure_autoexec_executes_cs2kit(cfg_dir: Path) -> Path:
 def render_video_txt(rec: recipe_mod.Recipe, vendor_id: str = "4203", device_id: str = "0") -> str:
     """Source 2 video.cfg (Version 17) tailored for Apple Silicon TBDR + DXMT."""
     disp = rec.display
+    cvars = rec.data.get("cvars") or {}
     width = disp.get("width", 1920)
     height = disp.get("height", 1080)
     fullscreen = int(disp.get("fullscreen", 0))
@@ -184,6 +300,7 @@ def render_video_txt(rec: recipe_mod.Recipe, vendor_id: str = "4203", device_id:
     aspect = str(disp.get("aspect", "16:9"))
     aspect_mode = "0" if aspect.startswith("4:3") else ("2" if aspect.startswith("16:10") else "1")
     nowindowborder = "0" if fullscreen else "1"
+    tex_stream_max = int(cvars.get("r_texture_stream_max_resolution", 512))
     return (
         '"video.cfg"\n'
         "{\n"
@@ -212,7 +329,7 @@ def render_video_txt(rec: recipe_mod.Recipe, vendor_id: str = "4203", device_id:
         '\t"setting.r_csgo_low_end_objects"\t\t"1"\n'
         '\t"setting.r_texturefilteringquality"\t\t"0"\n'
         '\t"setting.r_character_decal_resolution"\t\t"128"\n'
-        '\t"setting.r_texture_stream_max_resolution"\t\t"512"\n'
+        f'\t"setting.r_texture_stream_max_resolution"\t\t"{tex_stream_max}"\n'
         '\t"setting.msaa_samples"\t\t"0"\n'
         '\t"setting.r_csgo_cmaa_enable"\t\t"0"\n'
         '\t"setting.csm_max_num_cascades_override"\t\t"1"\n'
@@ -270,8 +387,21 @@ def csgo_cfg_dir() -> Optional[Path]:
 
 
 def apply(rec: recipe_mod.Recipe, write_cfg: bool = True, write_video: bool = False,
-          dry_run: bool = False, video_path: Optional[Path] = None) -> Dict[str, Any]:
+          dry_run: bool = False, video_path: Optional[Path] = None,
+          repair_video: bool = False) -> Dict[str, Any]:
     rec.require_valid()
+    if write_video and repair_video:
+        raise recipe_mod.RecipeError("--video and --repair-video cannot be combined; choose one")
+    target_video: Optional[Path] = None
+    repaired_content: Optional[str] = None
+    if repair_video:
+        target_video = Path(video_path) if video_path else account_video_path()
+        if target_video and target_video.is_file():
+            with target_video.open(encoding="utf-8", newline="") as handle:
+                repaired_content = update_video_txt(rec, handle.read())
+        else:
+            repaired_content = render_video_txt(rec)
+
     written: List[str] = []
     env_path = env_script_path(rec.name)
     if not dry_run:
@@ -296,33 +426,56 @@ def apply(rec: recipe_mod.Recipe, write_cfg: bool = True, write_video: bool = Fa
 
     video_written: Optional[str] = None
     userdata_videos: List[str] = []
-    userdata_targets = userdata_video_targets(cfg_dir) if write_video and not video_path else []
-    if write_video and (cfg_dir or video_path or userdata_targets):
-        if video_path:
-            target = Path(video_path)
-            if not dry_run:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                _write_preserving_readonly(target, render_video_txt(rec))
-            video_written = str(target)
-            written.append(video_written)
-        elif cfg_dir:
-            target = cfg_dir / "CS2Video.txt"
-            if not dry_run:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                _write_preserving_readonly(target, render_video_txt(rec))
-            video_written = str(target)
-            written.append(video_written)
-        for acct_video in userdata_targets:
-            vid, did = ("4203", "0")
-            if acct_video.is_file():
-                vid, did = _extract_gpu_ids(acct_video.read_text())
-            if not dry_run:
-                acct_video.parent.mkdir(parents=True, exist_ok=True)
-                _write_preserving_readonly(
-                    acct_video, render_video_txt(rec, vendor_id=vid, device_id=did), readonly=True
-                )
-            userdata_videos.append(str(acct_video))
-            written.append(str(acct_video))
+    if repair_video and (cfg_dir or target_video):
+        target = target_video or (cfg_dir / "CS2Video.txt")
+        if not dry_run:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _backup_once(target)
+            _write_preserving_readonly(target, repaired_content or render_video_txt(rec), readonly=False)
+        video_written = str(target)
+        written.append(video_written)
+    elif write_video:
+        userdata_targets = userdata_video_targets(cfg_dir) if not video_path else []
+        if cfg_dir or video_path or userdata_targets:
+            if video_path:
+                target = Path(video_path)
+                if not dry_run:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    _backup_once(target)
+                    _write_preserving_readonly(target, render_video_txt(rec))
+                video_written = str(target)
+                written.append(video_written)
+            elif cfg_dir:
+                target = cfg_dir / "CS2Video.txt"
+                if not dry_run:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    _backup_once(target)
+                    _write_preserving_readonly(target, render_video_txt(rec))
+                video_written = str(target)
+                written.append(video_written)
+            for acct_video in userdata_targets:
+                vid, did = ("4203", "0")
+                if acct_video.is_file():
+                    vid, did = _extract_gpu_ids(acct_video.read_text())
+                if not dry_run:
+                    acct_video.parent.mkdir(parents=True, exist_ok=True)
+                    _backup_once(acct_video)
+                    _write_preserving_readonly(
+                        acct_video, render_video_txt(rec, vendor_id=vid, device_id=did), readonly=True
+                    )
+                userdata_videos.append(str(acct_video))
+                written.append(str(acct_video))
+
+    from cs2kit import bottle
+
+    try:
+        bottle_rec = recipe_mod.load_default()
+        disable_overlay = not bool((bottle_rec.data.get("steam") or {}).get("overlay", False))
+    except recipe_mod.RecipeError:
+        disable_overlay = True
+    steam_cfg = bottle.apply_steam_localconfig(wineprefix(), disable_overlay=disable_overlay, dry_run=dry_run)
+    for path in steam_cfg["updated"]:
+        written.append(path)
 
     record = {
         "name": rec.name,
@@ -334,13 +487,15 @@ def apply(rec: recipe_mod.Recipe, write_cfg: bool = True, write_video: bool = Fa
         "autoexec": autoexec_written,
         "video_txt": video_written,
         "userdata_video_txts": userdata_videos,
+        "steam_localconfig": steam_cfg["updated"],
         "launch_options": rec.launch_options,
         "env": rec.env,
     }
     if not dry_run:
         write_json(active_path(), record)
     return {"record": record, "written": written, "dry_run": dry_run,
-            "cfg_dir": str(cfg_dir) if cfg_dir else None}
+            "cfg_dir": str(cfg_dir) if cfg_dir else None,
+            "steam_localconfig_skipped": steam_cfg["skipped_reason"]}
 
 
 def active_check() -> Check:
@@ -410,7 +565,8 @@ def cmd_apply(args) -> int:
         rec = recipe_mod.resolve(args.profile)
         result = apply(rec, write_cfg=not args.no_cfg, write_video=args.video,
                        dry_run=args.dry_run,
-                       video_path=Path(args.video_path) if args.video_path else None)
+                       video_path=Path(args.video_path) if args.video_path else None,
+                       repair_video=bool(getattr(args, "repair_video", False)))
     except recipe_mod.RecipeError as exc:
         return emit_error("config apply", str(exc), json_mode=args.json)
     if args.json:
@@ -420,10 +576,12 @@ def cmd_apply(args) -> int:
     print(f"Applied {record['name']} ({record['hash']}){' [dry run]' if args.dry_run else ''}")
     for path in result["written"]:
         print(f"  wrote {path}")
-    if record["video_txt"]:
+    if record["video_txt"] and Path(record["video_txt"]).name == "CS2Video.txt":
         print(f"  note: {VIDEO_TXT_CAVEAT}")
     if not result["cfg_dir"]:
         print("  note: CS2 is not installed yet, so no game cfg was written (T-008)")
+    if result.get("steam_localconfig_skipped"):
+        print(f"  note: {result['steam_localconfig_skipped']}")
     print("\nSteam > CS2 > Properties > Launch Options:")
     print("  " + " ".join(record["launch_options"]))
     print(f"\nShell: source {record['env_script']}")
@@ -475,9 +633,10 @@ def register(subparsers) -> None:
     p.add_argument("profile")
     p.add_argument("--no-cfg", action="store_true", help="do not write the game cfg")
     p.add_argument("--video", action="store_true",
-                   help="also write CS2Video.txt (the black-screen workaround, T-009)")
-    p.add_argument("--video-path", help="write CS2Video.txt here instead (its true location "
-                                        "under Wine is unconfirmed)")
+                   help="also write CS2Video.txt and userdata cs2_video.txt (the black-screen workaround, T-009)")
+    p.add_argument("--repair-video", action="store_true",
+                   help="non-destructively repair display settings in the account's cs2_video.txt (T-009); exit CS2 first")
+    p.add_argument("--video-path", help="explicit video config path (required with multiple accounts on --repair-video)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_apply)

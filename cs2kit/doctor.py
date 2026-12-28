@@ -266,6 +266,7 @@ def _environment_checks(snap: Dict[str, Any]) -> List[Check]:
                      "render at 1920x1080 or lower; native costs roughly 4x (T-009)"
                      if hidpi and not wants_hidpi else "", "T-009"))
     out.append(config.active_check())
+    out.append(bottle.steam_localconfig_check(Path(volatile.get("prefix") or wineprefix())))
     import json as _json
     import os as _os
     import subprocess as _subprocess

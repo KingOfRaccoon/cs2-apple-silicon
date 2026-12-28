@@ -41,17 +41,6 @@ wine:
       # back Wine's original d3d11/dxgi as *native* DLLs in system32 (cs2kit now
       # keeps them: cs2kit bottle restore-wine). Whether Wine will load its own
       # builtin PE as native is UNTESTED - do not write the override until it is.
-    steam.exe:
-      # Prevent Steam's steamui_audio from probing macOS virtual/capture CoreAudio
-      # HAL plugins (Background Music / AirBeamTV / mic), which can deadlock
-      # CSteamEngine::BMainLoop in AudioDeviceCreateIOProcID, and save Steam audio threads.
-      dll_overrides:
-        winecoreaudio.drv: ""
-    steamwebhelper.exe:
-      # Allow Chromium CEF audio.mojom.AudioService to access CoreAudio for
-      # Steam Voice capture/playback while 32-bit steam.exe keeps "" above.
-      dll_overrides:
-        winecoreaudio.drv: "builtin"
 
 dxmt:
   # MEASURED 2026-08-24: v0.80 loads and initialises Metal under stock Wine 11.15

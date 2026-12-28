@@ -36,6 +36,8 @@ cvars:
   rate: 786432
   engine_no_focus_sleep: 50
   snd_mix_async: 1
+  snd_ducktovolume: "1.0"
+  voice_always_sample_mic: 0
 
 provenance:
   sustained_fps: "T-017 two-hour soak, minute 5 vs minute 90"

@@ -148,3 +148,66 @@ def test_a_shared_steam_library_is_a_hard_failure(sandbox, monkeypatch):
 
     monkeypatch.setattr(doctor.bottle, "library_conflict", lambda prefix: None)
     assert "library-conflict" not in by_id(doctor.run_checks(healthy_snapshot(sandbox)))
+
+
+def test_doctor_steam_ui_check_grades_localconfig_and_user_reg(sandbox):
+    from cs2kit.util import SKIP
+
+    # No localconfig.vdf yet -> SKIP
+    checks = by_id(doctor.run_checks(healthy_snapshot(sandbox)))
+    assert checks["steam-ui"].status == SKIP
+
+    cfg = (sandbox.prefix / "drive_c" / "Program Files (x86)" / "Steam" /
+           "userdata" / "251419532" / "config" / "localconfig.vdf")
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        '"UserLocalConfigStore"\n{\n\t"system"\n\t{\n\t\t"EnableGameOverlay"\t\t"1"\n\t}\n}\n',
+        encoding="utf-8",
+    )
+    warn_checks = by_id(doctor.run_checks(healthy_snapshot(sandbox)))
+    assert warn_checks["steam-ui"].status == WARN
+    assert "EnableGameOverlay" in warn_checks["steam-ui"].detail
+    assert "LibraryLowPerfMode" in warn_checks["steam-ui"].detail
+    assert "bottle repair" in warn_checks["steam-ui"].fix
+
+    # All localconfig settings tuned -> PASS
+    patched, _ = bottle.patch_steam_localconfig(cfg.read_text(encoding="utf-8"))
+    cfg.write_text(patched, encoding="utf-8")
+    ok_checks = by_id(doctor.run_checks(healthy_snapshot(sandbox)))
+    assert ok_checks["steam-ui"].status == PASS
+
+    # Per-app 730 overlay enabled -> WARN
+    cfg.write_text(
+        patched.replace(
+            '"Broadcast"',
+            '"Software"\n\t{\n\t\t"Valve"\n\t\t{\n\t\t\t"Steam"\n\t\t\t{\n\t\t\t\t"apps"\n\t\t\t\t{\n'
+            '\t\t\t\t\t"730"\n\t\t\t\t\t{\n\t\t\t\t\t\t"EnableGameOverlay"\t\t"1"\n\t\t\t\t\t}\n'
+            '\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t"Broadcast"',
+        ) if '"Broadcast"' in patched else (
+            patched[:-2] + '\t"Software"\n\t{\n\t\t"Valve"\n\t\t{\n\t\t\t"Steam"\n\t\t\t{\n\t\t\t\t"apps"\n\t\t\t\t{\n'
+            '\t\t\t\t\t"730"\n\t\t\t\t\t{\n\t\t\t\t\t\t"EnableGameOverlay"\t\t"1"\n\t\t\t\t\t}\n'
+            '\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n'
+        ),
+        encoding="utf-8",
+    )
+    app_warn = by_id(doctor.run_checks(healthy_snapshot(sandbox)))
+    assert app_warn["steam-ui"].status == WARN
+    assert "apps.730.EnableGameOverlay" in app_warn["steam-ui"].detail
+
+    # Restore clean localconfig, then seed H264HWAccel=1 in user.reg (case-insensitive) -> WARN
+    cfg.write_text(patched, encoding="utf-8")
+    (sandbox.prefix / "user.reg").write_text(
+        'WINE REGISTRY Version 2\n[Software\\\\Valve\\\\Steam] 1\n"h264hwaccel"=dword:00000001\n',
+        encoding="latin-1",
+    )
+    reg_warn = by_id(doctor.run_checks(healthy_snapshot(sandbox)))
+    assert reg_warn["steam-ui"].status == WARN
+    assert "H264HWAccel" in reg_warn["steam-ui"].detail
+
+    # Malformed localconfig.vdf must WARN, never silently PASS
+    (sandbox.prefix / "user.reg").unlink()
+    cfg.write_text('"UserLocalConfigStore"\n{\n\t"broken"\n', encoding="utf-8")
+    bad_warn = by_id(doctor.run_checks(healthy_snapshot(sandbox)))
+    assert bad_warn["steam-ui"].status == WARN
+    assert "could not be parsed" in bad_warn["steam-ui"].detail
+

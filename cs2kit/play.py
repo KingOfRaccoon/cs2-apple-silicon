@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -32,28 +35,30 @@ def steam_client(prefix: Path) -> Optional[Path]:
 
 
 def _pids(name: str) -> List[str]:
-    """PIDs by exact process NAME.
+    """Match executable basenames, including Wine's full Windows process names.
 
-    Deliberately not `pgrep -f`: that matches the whole command line, so any shell
-    running a command that merely mentions `steam.exe` counts as Steam. That is
-    not hypothetical - it made the launcher believe Steam was already running and
-    silently skip starting it (measured 2026-08-25)."""
-    return [p for p in run(["pgrep", "-ix", name], timeout=10).out.split() if p.isdigit()]
+    `pgrep -ix steam.exe` misses a self-restarted Steam whose name is its Windows
+    path. `pgrep -f` also matches shells merely mentioning Steam. Read `comm`
+    instead: it contains the executable name without command-line arguments.
+    """
+    listing = run(["ps", "-axww", "-o", "pid=,comm="], timeout=10).out.splitlines()
+    found = []
+    for line in listing:
+        fields = line.strip().split(None, 1)
+        if len(fields) != 2 or not fields[0].isdigit():
+            continue
+        executable = re.split(r"[\\/]", fields[1].strip())[-1]
+        if executable.lower() == name.lower():
+            found.append(fields[0])
+    return found
 
 
 def game_running() -> bool:
     """Is CS2 up?
 
-    Not `pgrep -ix cs2.exe`: when Steam launches the game the process carries its
-    full Windows path (`C:\\Program Files (x86)\\Steam\\steamapps\\...\\cs2.exe`),
-    so an exact-name match misses it entirely and CS2Kit reports "not running"
-    while the game is on screen (measured 2026-08-26)."""
-    listing = run(["ps", "-axo", "command="], timeout=15).out.splitlines()
-    for line in listing:
-        low = line.lower()
-        if "cs2.exe" in low and " -lc " not in low and not low.startswith(("bash", "/bin/bash", "sh ")):
-            return True
-    return False
+    Match the executable basename via `comm` so Steam's full Windows path is
+    matched while shell commands merely mentioning `cs2.exe` are ignored."""
+    return bool(_pids("cs2.exe"))
 
 
 def steam_ready(prefix: Path, timeout: float = 90.0, min_offset: int = 0) -> bool:
@@ -94,10 +99,24 @@ def _connection_logged_in(log: Path) -> bool:
     return chunk.rfind("Logged On") > chunk.rfind("Logged Off")
 
 
-def steam_running() -> bool:
-    """Is the Steam *client* up? `steamservice.exe` and `steamwebhelper.exe` are
-    helpers that outlive it and must not be counted."""
-    return bool(_pids("steam.exe"))
+def steam_running(prefix: Optional[Path] = None) -> bool:
+    """Count only clients whose inherited WINEPREFIX identifies this bottle.
+
+    Windows executable paths are identical between bottles. A basename match
+    discovers candidates, but cannot establish ownership. Never log the process
+    environment, which can contain credentials unrelated to CS2Kit.
+    """
+    selected = Path(prefix or wineprefix()).expanduser().resolve()
+    for pid in _pids("steam.exe"):
+        process = run(["ps", "eww", "-p", pid, "-o", "command="], timeout=10)
+        if process.code:
+            continue
+        environment = re.split(r"\s+(?=[A-Za-z_]\w*=)", process.out.strip(), flags=re.ASCII)
+        owner = next((field.partition("=")[2] for field in environment
+                      if field.startswith("WINEPREFIX=")), "")
+        if owner and Path(owner).is_absolute() and Path(owner).resolve() == selected:
+            return True
+    return False
 
 
 def clean_stale_steam() -> List[str]:
@@ -185,11 +204,108 @@ def daemonize(log: Optional[Path] = None, debug_log: bool = False) -> None:
         handle.close()
 
 
+def _steam_app_launch_options(prefix: Path, appid: str = probe.APPID) -> List[str]:
+    """Read existing per-app LaunchOptions from Steam's localconfig.vdf, if unambiguous."""
+    steam_dir = prefix / "drive_c" / "Program Files (x86)" / "Steam" / "userdata"
+    if not steam_dir.is_dir():
+        return []
+    candidates = sorted(p for p in steam_dir.glob("*/config/localconfig.vdf") if p.is_file())
+    real_accounts = [p for p in candidates if p.parents[1].name != "0"]
+    selected = real_accounts or candidates
+    if len(selected) != 1:
+        return []
+    try:
+        text = selected[0].read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    token_re = re.compile(r'"((?:\\.|[^"\\])*)"|[{}]')
+    tokens: List[str] = []
+    # Strip // comments outside quoted strings simply line-by-line or tokenize quoted/brace tokens
+    for line in text.splitlines():
+        pos = 0
+        while pos < len(line):
+            ch = line[pos]
+            if ch.isspace():
+                pos += 1
+                continue
+            if line.startswith("//", pos):
+                break
+            m = token_re.match(line, pos)
+            if m:
+                tokens.append('"' + m.group(1) + '"' if m.group(1) is not None else m.group(0))
+                pos = m.end()
+            else:
+                pos += 1
+    stack: List[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "}":
+            if stack:
+                stack.pop()
+            i += 1
+            continue
+        if tok.startswith('"') and i + 1 < len(tokens):
+            key = tok[1:-1]
+            nxt = tokens[i + 1]
+            if nxt == "{":
+                stack.append(key.lower())
+                i += 2
+                continue
+            if nxt.startswith('"'):
+                if len(stack) >= 2 and stack[-2] == "apps" and stack[-1] == appid.lower() and key.lower() == "launchoptions":
+                    val = nxt[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                    try:
+                        return shlex.split(val)
+                    except ValueError:
+                        return []
+                i += 2
+                continue
+        i += 1
+    return []
+
+
+def _dedupe_steam_options(options: List[str], steam_options: List[str]) -> List[str]:
+    """Drop standalone -flag options already configured in Steam's LaunchOptions."""
+    steam_set = set(steam_options)
+    if not steam_set:
+        return list(options)
+    deduped: List[str] = []
+    for i, tok in enumerate(options):
+        is_standalone = tok.startswith("-") and (
+            i + 1 >= len(options) or options[i + 1].startswith(("-", "+"))
+        )
+        if is_standalone and tok in steam_set:
+            continue
+        deduped.append(tok)
+    return deduped
+
+
 def cmd_play(args) -> int:
+    if getattr(args, "game_mode", False):
+        os.environ["CS2KIT_GAME_MODE"] = "1"
     debug_log = bool(getattr(args, "debug_log", False) or os.environ.get("CS2KIT_DEBUG_LOG") == "1")
     if getattr(args, "detach", False) and not args.print_only:
         daemonize(debug_log=debug_log)
     prefix = Path(args.prefix) if args.prefix else wineprefix()
+    prev_wineprefix = os.environ.get("WINEPREFIX")
+    if args.prefix:
+        os.environ["WINEPREFIX"] = str(prefix)
+    try:
+        return _cmd_play_with_prefix(args, prefix, debug_log)
+    finally:
+        if prev_wineprefix is None:
+            os.environ.pop("WINEPREFIX", None)
+        else:
+            os.environ["WINEPREFIX"] = prev_wineprefix
+
+
+def _steam_has_autologin(prefix: Path) -> bool:
+    """Return True when Steam's user.reg records a non-empty AutoLoginUser."""
+    return bool(bottle.read_steam_user_reg(prefix).get("autologinuser", "").strip())
+
+
+def _cmd_play_with_prefix(args, prefix: Path, debug_log: bool) -> int:
 
     verdict = integrity.verify()
     if (not args.print_only and verdict.status == WARN and verdict.baseline_buildid and verdict.buildid
@@ -214,7 +330,7 @@ def cmd_play(args) -> int:
         # Fixing this needs Steam, so open it rather than leaving the player stuck
         # in front of a dialog telling them to use an app that is not running.
         client = steam_client(prefix)
-        if client and not steam_running() and not args.print_only:
+        if client and not steam_running(prefix) and not args.print_only:
             _start_steam(prefix, client)
         message = (f"{verdict.message}. In Steam, right-click CS2 > Properties > "
                    "Installed Files > Verify integrity of game files.")
@@ -226,7 +342,7 @@ def cmd_play(args) -> int:
     if problem and not args.start_steam_anyway:
         # Starting Steam is usually the fix, so do it before complaining about the game.
         client = steam_client(prefix)
-        if not args.print_only and client and probe.cs2_exe() is None and not steam_running():
+        if not args.print_only and client and probe.cs2_exe() is None and not steam_running(prefix):
             _start_steam(prefix, client)
         if getattr(args, "gui", False) and not args.print_only:
             notify(problem)
@@ -262,11 +378,19 @@ def cmd_play(args) -> int:
     except OSError:
         conn_offset = 0
     started_cold = False
-    if not args.print_only and client and not steam_running():
+    steam_ok: Optional[bool] = True
+    if not args.print_only and client and not steam_running(prefix):
         # --print-only promises "print the plan, start nothing" (docs/cli-reference.md),
         # measured 2026-09-16: it used to start a whole Steam client before printing.
-        _start_steam(prefix, client, plan["env"], silent=False, debug_log=debug_log)
+        use_silent = (not args.steam_only) and _steam_has_autologin(prefix)
+        steam_ok = _start_steam(prefix, client, plan["env"], silent=use_silent, debug_log=debug_log)
         started_cold = True
+
+    if steam_ok is False and not args.steam_only and not args.direct:
+        message = "Steam did not finish logging in in time; finish logging in and launch again"
+        if getattr(args, "gui", False) and not args.print_only:
+            notify(message)
+        return emit_error("play", message, EXIT_NOT_READY, args.json)
 
     if not args.print_only and not args.steam_only and not args.direct and client:
         if not started_cold and not _connection_logged_in(conn_log):
@@ -300,7 +424,8 @@ def cmd_play(args) -> int:
         if client is None:
             return emit_error("play", "no Steam client in the bottle - run `cs2kit setup`",
                               EXIT_NOT_READY, args.json)
-        cmd = [wine, str(client), "-no-cef-sandbox", "-cef-disable-gpu", "-applaunch", probe.APPID, *plan["options"]]
+        applaunch_opts = _dedupe_steam_options(plan["options"], _steam_app_launch_options(prefix))
+        cmd = [wine, str(client), "-no-cef-sandbox", "-cef-disable-gpu", "-applaunch", probe.APPID, *applaunch_opts]
         target_dir = client.parent
 
     if args.json or args.print_only:
@@ -334,10 +459,9 @@ def governor_bin() -> Optional[Path]:
 
 def ensure_governor() -> Optional[int]:
     """Start native ~/.local/bin/cs2_governor if installed and not already running."""
-    import subprocess
     pids = _pids("cs2_governor")
     if pids:
-        return pids[0]
+        return int(pids[0])
     binary = governor_bin()
     if binary is None:
         return None
@@ -349,6 +473,53 @@ def ensure_governor() -> Optional[int]:
         start_new_session=True,
     )
     return proc.pid
+
+
+_TCPIP_PARAMS_RE = re.compile(
+    r"^\[system\\\\(?:currentcontrolset|controlset\d+)\\\\services\\\\tcpip\\\\parameters\]",
+    re.IGNORECASE,
+)
+
+
+def _clear_system_reg_domain_offline(prefix: Path) -> bool:
+    """Clear Domain='local' only inside Tcpip\\Parameters when the bottle is offline."""
+    reg_file = prefix / "system.reg"
+    if not reg_file.is_file():
+        return False
+    try:
+        raw = reg_file.read_text(encoding="latin-1")
+    except OSError:
+        return False
+    in_tcpip = False
+    changed = False
+    out_lines: List[str] = []
+    for line in raw.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_tcpip = bool(_TCPIP_PARAMS_RE.match(stripped))
+        elif in_tcpip and stripped.lower() == '"domain"="local"':
+            eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            indent = line[:len(line) - len(line.lstrip())]
+            line = f'{indent}"Domain"=""{eol}'
+            changed = True
+        out_lines.append(line)
+    if not changed:
+        return False
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".system.reg.tmp.", dir=str(prefix))
+        try:
+            with os.fdopen(fd, "w", encoding="latin-1") as handle:
+                handle.write("".join(out_lines))
+            os.replace(tmp_name, reg_file)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        return False
+    return True
 
 
 def _clear_wine_tcpip_domain(wine: str, prefix: Path, env: Dict[str, str]) -> None:
@@ -404,7 +575,7 @@ def _clear_wine_tcpip_domain(wine: str, prefix: Path, env: Dict[str, str]) -> No
 
 
 def _start_steam(prefix: Path, client: Path, env: Optional[Dict[str, str]] = None,
-                 silent: bool = False, debug_log: bool = False) -> None:
+                 silent: bool = False, debug_log: bool = False) -> bool:
     clean_stale_steam()
     full = dict(os.environ)
     full.update(env or {"WINEPREFIX": str(prefix), "WINEMSYNC": "1", "WINEDEBUG": "-all"})
@@ -423,12 +594,16 @@ def _start_steam(prefix: Path, client: Path, env: Optional[Dict[str, str]] = Non
     wine_root_low = str(wine_root).lower() if wine_root else ""
     if not ("crossover" in wine_root_low or "cx26" in wine_root_low):
         _clear_wine_tcpip_domain(wine, prefix, full)
+    else:
+        _clear_system_reg_domain_offline(prefix)
     conn_log = prefix / "drive_c" / "Program Files (x86)" / "Steam" / "logs" / "connection_log.txt"
     try:
         conn_offset = conn_log.stat().st_size if conn_log.is_file() else 0
     except OSError:
         conn_offset = 0
     cmd = [wine, str(client), *STEAM_BG_FLAGS]
+    if os.environ.get("CS2KIT_CEF_DEBUG") == "1":
+        cmd.append("-cef-enable-debugging")
     if silent:
         cmd.append("-silent")
     if debug_log or os.environ.get("CS2KIT_DEBUG_LOG") == "1":
@@ -446,18 +621,20 @@ def _start_steam(prefix: Path, client: Path, env: Optional[Dict[str, str]] = Non
                          env=full, start_new_session=True)
     for _ in range(20):
         time.sleep(2)
-        if steam_running():
+        if steam_running(prefix):
             if conn_log.is_file():
-                if steam_ready(prefix, min_offset=conn_offset):
-                    try:
-                        settle = max(0.0, float(os.environ.get("CS2KIT_STEAM_SETTLE_SEC", STEAM_POST_LOGIN_SETTLE)))
-                    except ValueError:
-                        settle = STEAM_POST_LOGIN_SETTLE
-                    if settle > 0:
-                        time.sleep(settle)
+                if not steam_ready(prefix, min_offset=conn_offset):
+                    return False
+                try:
+                    settle = max(0.0, float(os.environ.get("CS2KIT_STEAM_SETTLE_SEC", STEAM_POST_LOGIN_SETTLE)))
+                except ValueError:
+                    settle = STEAM_POST_LOGIN_SETTLE
+                if settle > 0:
+                    time.sleep(settle)
             else:
                 time.sleep(10)      # let the client finish logging in before -applaunch
-            return
+            return True
+    return False
 
 
 def register(subparsers) -> None:
@@ -482,6 +659,8 @@ def register(subparsers) -> None:
                         help="skip the readiness checks")
     parser.add_argument("--debug-log", action="store_true",
                         help="write launcher and Steam startup logs to ~/CS2/cs2kit-app.log")
+    parser.add_argument("--game-mode", action="store_true",
+                        help="opt into macOS Game Mode via CS2KitWine.app (may throttle background voice apps)")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("extra", nargs="*", help="extra launch options")
     parser.set_defaults(func=cmd_play)

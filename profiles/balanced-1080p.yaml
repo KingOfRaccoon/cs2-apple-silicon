@@ -27,22 +27,25 @@ display:
   hidpi: false
   fullscreen: 0
   coop_fullscreen: 1
-  refresh_hz: 120
+  refresh_hz: 144
   aspect: "16:9"
 
 cvars:
-  fps_max: 0
-  fps_max_ui: 120
+  fps_max: 144
+  fps_max_ui: 144
   rate: 786432
   cl_interp_ratio: 1
+  cl_net_buffer_ticks: 0
   cl_cq_min_queue: -1
   engine_no_focus_sleep: 0
   r_low_latency: 0
   engine_low_latency_sleep_after_client_tick: 0
   r_show_build_info: 0
-  snd_mixahead: "0.025"
+  snd_mixahead: "0.01"
   snd_mix_async: 1
   snd_spatialize_lerp: 0
+  snd_ducktovolume: "1.0"
+  voice_always_sample_mic: 0
   cl_predict_body_shot_fx: 0
   cl_predict_head_shot_fx: 0
   cl_predict_kill_ragdolls: 0

@@ -1,0 +1,76 @@
+# Ultimate Apple Silicon M4 Pro / Hardware MetalFX 720p->1080p DXMT v0.80 + Wine 11.0 / 10.0 MSync profile
+schema: 1
+kind: profile
+name: ultimate-metalfx
+description: "Ultimate 720p->1080p 144Hz hardware MetalFX Spatial Upscaling profile (1.5x MTLFXSpatialScaler + TBDR zero-spill)"
+
+env:
+  WINEMSYNC: 1
+  WINEESYNC: 0
+  WINEDEBUG: "-all"
+  WINEDLLOVERRIDES: "winegstreamer=;winedbg.exe="
+  MTL_HUD_ENABLED: 0
+  DXMT_METALFX_SPATIAL_SWAPCHAIN: 1
+  DXMT_CONFIG: "dxgi.forceSDR=true;d3d11.preferredMaxFrameRate=0;d3d11.metalSpatialUpscaleFactor=1.5"
+  DXMT_LOG_LEVEL: "none"
+  DXMT_SHADER_CACHE: 1
+  DXMT_SHADER_CACHE_PATH: "$HOME/.cs2kit/shader-cache"
+
+game:
+  launch_options:
+    - -novid
+    - -nojoy
+    - -console
+
+display:
+  width: 1280
+  height: 720
+  hidpi: false
+  fullscreen: 1
+  coop_fullscreen: 0
+  refresh_hz: 144
+  aspect: "16:9"
+
+cvars:
+  fps_max: 0
+  fps_max_ui: 144
+  fps_max_tools: 60
+  rate: 786432
+  cl_interp_ratio: 1
+  cl_cq_min_queue: -1
+  cl_net_buffer_ticks: 0
+  engine_no_focus_sleep: 0
+  r_low_latency: 0
+  engine_low_latency_sleep_after_client_tick: 0
+  r_texture_stream_max_resolution: 512
+  r_csgo_mboit_force_mixed_resolution: 1
+  r_drawtracers_firstperson: 0
+  r_show_build_info: 0
+  r_player_visibility_mode: 1
+  cl_particle_fallback_base: 10
+  cl_particle_fallback_multiplier: "2.5"
+  cl_particle_sim_fallback_threshold_ms: "1.5"
+  cl_particle_sim_fallback_base_multiplier: 10
+  cl_predict_body_shot_fx: 0
+  cl_predict_head_shot_fx: 0
+  cl_predict_kill_ragdolls: 0
+  cl_ragdoll_limit: 0
+  func_break_max_pieces: 2
+  cl_allow_animated_avatars: 0
+  cl_teamcounter_playercount_instead_of_avatars: 1
+  cl_hud_radar_blur_background: 0
+  snd_mixahead: "0.01"
+  snd_mix_async: 1
+  snd_spatialize_lerp: 0
+  snd_steamaudio_enable_perspective_correction: 0
+  snd_headphone_eq: 0
+  snd_ducktovolume: "1.0"
+  voice_always_sample_mic: 0
+
+provenance:
+  metalfx_upscaler: "not measured - DXMT MTLD3D11SwapChain<true> 1280x720 * 1.5 -> 1920x1080 MTLFXSpatialScaler"
+  swapchain: "Workshop 3240880604 VProf: Discard|NoTear 0.83 ms Present vs 2.44 ms FlipDiscard"
+  tbdr_pipeline: "sc_hdr_enabled_override 3 -> R11G11B10_FLOAT, eliminates FP32/FP16 RT spill"
+  shader_cache: "DXMT v0.80 DXMT_SHADER_CACHE_PATH persistent cache"
+
+notes: "Optional GPU-headroom profile using Apple Silicon hardware MTLFXSpatialScaler (720p internal -> 1080p output); apply with --video to sync 1280x720 cs2_video.txt."

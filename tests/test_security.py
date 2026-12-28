@@ -210,7 +210,7 @@ def test_steam_start_uses_an_argument_array_and_no_shell(sandbox, monkeypatch):
     client.write_bytes(b"client")
     monkeypatch.setenv("HOME", str(sandbox.root))
     monkeypatch.setattr(play.bottle, "wine_root", lambda: sandbox.root / "wine")
-    monkeypatch.setattr(play, "steam_running", lambda: True)
+    monkeypatch.setattr(play, "steam_running", lambda *a: True)
     monkeypatch.setattr(play.time, "sleep", lambda seconds: None)
     calls = []
     monkeypatch.setattr(play.subprocess, "Popen", lambda cmd, **kw: calls.append((cmd, kw)))

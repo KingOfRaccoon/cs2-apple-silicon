@@ -39,9 +39,7 @@ def test_desired_registry_sets_windows_versions_and_no_dxmt_overrides(sandbox):
     flat = {(k.split("Wine")[-1], n): v for k, n, v in triples}
     assert flat[("", "Version")] == "win10"
     assert flat[(r"\AppDefaults\cs2.exe", "Version")] == "win8"
-    assert not [key for key in flat if key[0] == r"\DllOverrides" or key[1] in ("d3d11", "dxgi", "d3d10core")]
-    assert flat[(r"\AppDefaults\steam.exe\DllOverrides", "winecoreaudio.drv")] == ""
-    assert flat[(r"\AppDefaults\steamwebhelper.exe\DllOverrides", "winecoreaudio.drv")] == "builtin"
+    assert not [key for key in flat if "DllOverrides" in key[0]]
 
 
 def test_create_writes_state_and_registry(sandbox):
@@ -79,17 +77,6 @@ def test_diff_finds_drift_and_repair_fixes_it(sandbox):
 
     result = bottle.repair(recipe, sandbox.prefix, runner)
     assert result["fixed"] == [r"Wine\AppDefaults\cs2.exe\Version"]
-    assert bottle.diff(recipe, sandbox.prefix, runner) == {}
-
-    del runner.registry[(bottle.WINE_KEY + r"\AppDefaults\steam.exe\DllOverrides", "winecoreaudio.drv")]
-    missing_drift = bottle.diff(recipe, sandbox.prefix, runner)
-    assert r"Wine\AppDefaults\steam.exe\DllOverrides\winecoreaudio.drv" in missing_drift
-    assert missing_drift[r"Wine\AppDefaults\steam.exe\DllOverrides\winecoreaudio.drv"] == {
-        "expected": "",
-        "actual": None,
-    }
-    repair_missing = bottle.repair(recipe, sandbox.prefix, runner)
-    assert repair_missing["fixed"] == [r"Wine\AppDefaults\steam.exe\DllOverrides\winecoreaudio.drv"]
     assert bottle.diff(recipe, sandbox.prefix, runner) == {}
 
 
@@ -370,9 +357,10 @@ def test_detect_dxmt_version_reads_embedded_tag_and_falls_back(sandbox, tmp_path
     assert res["state"]["dxmt_version"] == "v0.80"
 
 
-def test_ensure_wine_game_bundle_builds_unmodified_loader_and_updates_wineloader(sandbox, tmp_path):
+def test_ensure_wine_game_bundle_builds_unmodified_loader_and_updates_wineloader(sandbox, tmp_path, monkeypatch):
     from pathlib import Path
 
+    monkeypatch.delenv("CS2KIT_GAME_MODE", raising=False)
     wine = fake_wine(tmp_path / "wine-game")
     (wine / "lib" / "wine" / "x86_64-unix").mkdir(parents=True, exist_ok=True)
     (wine / "lib64").mkdir(exist_ok=True)
@@ -389,6 +377,7 @@ def test_ensure_wine_game_bundle_builds_unmodified_loader_and_updates_wineloader
     plist = (wine / "CS2KitWine.app" / "Contents" / "Info.plist").read_text()
     assert "<key>LSSupportsGameMode</key><true/>" in plist
     assert "<key>GCSupportsGameMode</key><true/>" in plist
+    assert "public.app-category.action-games" in plist
     assert "NSMicrophoneUsageDescription" in plist
     assert "LSUIElement" not in plist
 
@@ -396,9 +385,30 @@ def test_ensure_wine_game_bundle_builds_unmodified_loader_and_updates_wineloader
     assert (contents / "lib").is_symlink() and (contents / "lib").readlink() == Path("..") / ".." / "lib"
     assert (contents / "lib64").is_symlink() and (contents / "lib64").readlink() == Path("..") / ".." / "lib64"
     assert (contents / "share").is_symlink() and (contents / "share").readlink() == Path("..") / ".." / "share"
+
+    # Voice-safe default uses bin/wine and omits CS2KIT_GAME_LOADER even when CS2KitWine.app exists.
+    assert bottle.wine_loader_bin(wine) == wine / "bin" / "wine"
+    default_env = bottle.wine_runtime_env(wine)
+    assert default_env["WINELOADER"] == str(wine / "bin" / "wine")
+    assert "CS2KIT_GAME_LOADER" not in default_env
+
+    # Opt-in via parameter or CS2KIT_GAME_MODE=1 activates CS2KitWine.app + CS2KIT_GAME_LOADER.
+    assert bottle.wine_loader_bin(wine, game_mode=True) == bundled
+    gm_env = bottle.wine_runtime_env(wine, game_mode=True)
+    assert gm_env["WINELOADER"] == str(bundled)
+    assert gm_env["CS2KIT_GAME_LOADER"] == str(bundled)
+    monkeypatch.setenv("CS2KIT_GAME_MODE", "1")
     assert bottle.wine_loader_bin(wine) == bundled
-    assert bottle.wine_runtime_env(wine)["WINELOADER"] == str(bundled)
+    assert bottle.wine_runtime_env(wine)["CS2KIT_GAME_LOADER"] == str(bundled)
+    monkeypatch.delenv("CS2KIT_GAME_MODE", raising=False)
     assert bottle._wine_root_from_binary(bundled) == wine
+
+    # Explicit game_mode=False still writes disabled plist metadata when requested.
+    bottle.ensure_wine_game_bundle(wine, game_mode=False)
+    off_plist = (wine / "CS2KitWine.app" / "Contents" / "Info.plist").read_text()
+    assert "<key>LSSupportsGameMode</key><false/>" in off_plist
+    assert "<key>GCSupportsGameMode</key><false/>" in off_plist
+    assert "public.app-category.utilities" in off_plist
 
 
 def test_builtin_install_syncs_stale_system32_graphics_dlls(sandbox, tmp_path):
@@ -463,7 +473,7 @@ def test_patch_adhoc_wine_info_plist_updates_adhoc_and_skips_hardened(tmp_path, 
     assert len(patched) == len(raw)
     assert b"LSUIElement" not in patched
     assert b"org.cs2kit.winehost" in patched
-    assert b"LSSupportsGameMode" in patched
+    assert b"<key>LSSupportsGameMode</key><true/>" in patched
     assert any(c[:3] == ["/usr/bin/codesign", "--force", "--sign"] for c in calls)
 
     # Hardened Runtime / TeamID binary must never be modified or re-signed.
@@ -522,4 +532,105 @@ def test_ensure_wine_game_bundle_uses_adhoc_preloader_when_bin_lacks_plist(tmp_p
     ntdll_link = bundled.parent / "ntdll.so"
     assert ntdll_link.is_symlink()
     assert str(ntdll_link.readlink()) == "../../../lib/wine/x86_64-unix/ntdll.so"
+
+
+def test_create_and_repair_set_steam_cef_registry_dwords(sandbox):
+    runner = FakeRunner(sandbox.prefix)
+    bottle.create(rec(sandbox), prefix=sandbox.prefix, runner=runner)
+    for key in ("GPUAccelWebViewsV3", "GPUAccelWebViews", "H264HWAccel", "SmoothScrollWebViews"):
+        assert runner.registry[(bottle.STEAM_VALVE_KEY, key)] == "0"
+
+    runner.registry[(bottle.STEAM_VALVE_KEY, "H264HWAccel")] = "1"
+    runner.registry[(bottle.STEAM_VALVE_KEY, "SmoothScrollWebViews")] = "1"
+    bottle.repair(rec(sandbox), prefix=sandbox.prefix, runner=runner)
+    assert runner.registry[(bottle.STEAM_VALVE_KEY, "H264HWAccel")] == "0"
+    assert runner.registry[(bottle.STEAM_VALVE_KEY, "SmoothScrollWebViews")] == "0"
+
+
+def test_patch_steam_localconfig_updates_and_preserves_file():
+    sample = (
+        '"UserLocalConfigStore"\n'
+        '{\n'
+        '\t"system"\n'
+        '\t{\n'
+        '\t\t"EnableGameOverlay"\t\t"1"\n'
+        '\t\t"PushToTalkKey"\t\t"0"\n'
+        '\t}\n'
+        '\t"Software"\n'
+        '\t{\n'
+        '\t\t"Valve"\n'
+        '\t\t{\n'
+        '\t\t\t"Steam"\n'
+        '\t\t\t{\n'
+        '\t\t\t\t"apps"\n'
+        '\t\t\t\t{\n'
+        '\t\t\t\t\t"730"\n'
+        '\t\t\t\t\t{\n'
+        '\t\t\t\t\t\t"LaunchOptions"\t\t"-novid -console"\n'
+        '\t\t\t\t\t\t"EnableGameOverlay"\t\t"1"\n'
+        '\t\t\t\t\t}\n'
+        '\t\t\t\t}\n'
+        '\t\t\t}\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\t"WebStorage"\n'
+        '\t{\n'
+        '\t\t"LibraryLowPerfMode"\t\t"0"\n'
+        '\t\t"SteamVoiceSettings_1"\t\t"{\\"inputGain\\":0.86,\\"nested\\":\\"a}b\\"}"\n'
+        '\t}\n'
+        '}\n'
+    )
+    patched, changed = bottle.patch_steam_localconfig(sample, disable_overlay=True)
+    assert set(changed) == {
+        "system.EnableGameOverlay",
+        "apps.730.EnableGameOverlay",
+        "WebStorage.LibraryLowPerfMode",
+        "WebStorage.LibraryLowBandwidthMode",
+        "WebStorage.LibraryDisableCommunityContent",
+    }
+    assert '"SteamVoiceSettings_1"\t\t"{\\"inputGain\\":0.86,\\"nested\\":\\"a}b\\"}"' in patched
+    assert '"LaunchOptions"\t\t"-novid -console"' in patched
+    assert '"PushToTalkKey"\t\t"0"' in patched
+
+    # Idempotent on second pass
+    again, changed_again = bottle.patch_steam_localconfig(patched, disable_overlay=True)
+    assert changed_again == []
+    assert again == patched
+
+    # Creates missing system and WebStorage blocks cleanly
+    minimal = '"UserLocalConfigStore"\n{\n\t"Broadcast"\n\t{\n\t\t"Permissions"\t\t"1"\n\t}\n}\n'
+    patched_min, changed_min = bottle.patch_steam_localconfig(minimal, disable_overlay=True)
+    assert "system.EnableGameOverlay" in changed_min
+    assert "WebStorage.LibraryLowPerfMode" in changed_min
+    again_min, changed_min_again = bottle.patch_steam_localconfig(patched_min, disable_overlay=True)
+    assert changed_min_again == []
+    assert again_min == patched_min
+
+
+def test_apply_steam_localconfig_respects_running_steam_and_repair(sandbox, monkeypatch):
+    from cs2kit import play
+
+    cfg = (sandbox.prefix / "drive_c" / "Program Files (x86)" / "Steam" /
+           "userdata" / "251419532" / "config" / "localconfig.vdf")
+    cfg.parent.mkdir(parents=True)
+    original = '"UserLocalConfigStore"\n{\n\t"system"\n\t{\n\t\t"EnableGameOverlay"\t\t"1"\n\t}\n}\n'
+    cfg.write_text(original, encoding="utf-8")
+
+    monkeypatch.setattr(play, "steam_running", lambda *a: True)
+    skipped = bottle.apply_steam_localconfig(sandbox.prefix)
+    assert skipped["skipped_reason"] and not skipped["updated"]
+    assert cfg.read_text(encoding="utf-8") == original
+
+    monkeypatch.setattr(play, "steam_running", lambda *a: False)
+    runner = FakeRunner(sandbox.prefix)
+    bottle.create(rec(sandbox), prefix=sandbox.prefix, runner=runner)
+    result = bottle.repair(rec(sandbox), prefix=sandbox.prefix, runner=runner)
+    assert str(cfg) in result["steam_localconfig"]["updated"]
+    assert cfg.with_name("localconfig.vdf.cs2kit-backup").is_file()
+    updated_text = cfg.read_text(encoding="utf-8")
+    assert '"EnableGameOverlay"\t\t"0"' in updated_text
+    assert '"LibraryLowPerfMode"\t\t"1"' in updated_text
+    assert '"LibraryLowBandwidthMode"\t\t"1"' in updated_text
+    assert '"LibraryDisableCommunityContent"\t\t"1"' in updated_text
+
 

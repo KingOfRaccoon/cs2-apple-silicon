@@ -78,16 +78,20 @@ def test_stage_dylibs_is_required_and_idempotent(tmp_path):
 
 
 def test_app_bundle_is_double_clickable_and_guarded(sandbox, tmp_path, cs2_tree):
+    import plistlib
+
     wine_root = tmp_path / "wine"
     (wine_root / "bin").mkdir(parents=True)
     dest = tmp_path / "CS2.app"
     result = app_mod.build_app(dest, wine_root, prefix=sandbox.prefix, profile="balanced-1080p")
 
     assert result["kind"] in ("applet", "script")
+    assert result["game_mode"] is False
     assert (dest / "Contents" / "Info.plist").is_file()
-    plist = (dest / "Contents" / "Info.plist").read_text()
-    assert "<key>LSSupportsGameMode</key><true/>" in plist
-    assert "<key>GCSupportsGameMode</key><true/>" in plist
+    info = plistlib.loads((dest / "Contents" / "Info.plist").read_bytes())
+    assert "LSSupportsGameMode" not in info
+    assert "GCSupportsGameMode" not in info
+    assert info["NSAppSleepDisabled"] is True
     # An applet stores the script compiled; the fallback stores it as text. Either
     # way the launch instructions must be inside the bundle.
     import shutil as _sh
@@ -105,16 +109,173 @@ def test_app_bundle_is_double_clickable_and_guarded(sandbox, tmp_path, cs2_tree)
     # The app must not stay attached: `cs2kit play --detach` double-forks, so
     # AppleScript's `do shell script` cannot reap the game or Steam.
     assert "--detach" in body
+    assert "--steam-only" not in body, "the app must pass profile options through Steam"
     assert str(sandbox.prefix) in body
     assert "/steamapps/common/" not in body, "no game path may be baked into the app"
     # Problems are reported by `cs2kit play --gui`, which puts up the dialog itself -
     # the app must not block on one, or LaunchServices refuses the next launch.
     assert "--gui" in body
 
-    assert (dest / "Contents" / "Info.plist").is_file()
-    plist = (dest / "Contents" / "Info.plist").read_text()
-    assert "<key>LSSupportsGameMode</key><true/>" in plist
-    assert "<key>GCSupportsGameMode</key><true/>" in plist
+
+def test_app_prefers_native_applet_and_preserves_identity(sandbox, tmp_path, monkeypatch):
+    import plistlib
+    from types import SimpleNamespace
+
+    dest = tmp_path / "CS2Kit.app"
+    calls = []
+
+    def compile_app(path, prefix, profile, stop=False):
+        assert stop is False
+        calls.append((prefix, profile))
+        resources = path / "Contents" / "Resources"
+        resources.mkdir(parents=True)
+        (path / "Contents" / "Info.plist").write_bytes(
+            plistlib.dumps({"CFBundleExecutable": "applet"}))
+        return "applet"
+
+    def no_script(*args, **kwargs):
+        pytest.fail("native applet was replaced with an unlaunchable shell bundle")
+
+    def sign_app(cmd, **kwargs):
+        assert cmd == ["/usr/bin/codesign", "--force", "--sign", "-", str(dest)]
+        info = plistlib.loads((dest / "Contents" / "Info.plist").read_bytes())
+        assert info["CFBundleDisplayName"] == "Counter-Strike 2"
+        assert (dest / "Contents" / "Resources" / "applet.icns").is_file()
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(app_mod, "_compile_applet", compile_app)
+    monkeypatch.setattr(app_mod, "_write_script_app", no_script)
+    monkeypatch.setattr(app_mod.shutil, "which", lambda name: "/usr/bin/codesign")
+    monkeypatch.setattr(app_mod.subprocess, "run", sign_app)
+    result = app_mod.build_app(dest, tmp_path / "wine", prefix=sandbox.prefix,
+                               profile="balanced-1080p", name="Counter-Strike 2")
+    assert result["kind"] == "applet"
+    assert calls == [(sandbox.prefix, "balanced-1080p")]
+    info = plistlib.loads((dest / "Contents" / "Info.plist").read_bytes())
+    assert info["CFBundleExecutable"] == "applet"
+    assert info["CFBundleIdentifier"] == "org.cs2kit.cs2kit"
+    assert info["CFBundleDisplayName"] == "Counter-Strike 2"
+
+
+def test_app_uses_script_fallback_without_compiler(sandbox, tmp_path, monkeypatch):
+    monkeypatch.setattr(app_mod, "_compile_applet", lambda *args, **kw: None)
+    dest = tmp_path / "Fallback.app"
+    result = app_mod.build_app(dest, tmp_path / "wine", prefix=sandbox.prefix)
+    assert result["kind"] == "script"
+    body = (dest / "Contents" / "MacOS" / "cs2kit-launch").read_text()
+    assert "--steam-only" not in body
+    assert "--detach" in body
+    assert "--game-mode" not in body
+
+
+def test_app_bundle_game_mode_opt_in(sandbox, tmp_path):
+    import plistlib
+    import shutil as _sh
+    import subprocess as _sp
+
+    wine_root = tmp_path / "wine"
+    (wine_root / "bin").mkdir(parents=True)
+    dest = tmp_path / "CS2-GameMode.app"
+    result = app_mod.build_app(dest, wine_root, prefix=sandbox.prefix,
+                               profile="balanced-1080p", game_mode=True)
+    assert result["game_mode"] is True
+    info = plistlib.loads((dest / "Contents" / "Info.plist").read_bytes())
+    assert info["LSSupportsGameMode"] is True
+    assert info["GCSupportsGameMode"] is True
+    if result["kind"] == "applet" and _sh.which("osadecompile"):
+        body = _sp.run(["osadecompile", str(dest)], capture_output=True, text=True,
+                       timeout=60).stdout
+    else:
+        body = (dest / "Contents" / "MacOS" / "cs2kit-launch").read_text()
+    assert "--game-mode" in body
+
+
+def test_quit_app_runs_only_prefix_scoped_stop(sandbox, tmp_path, monkeypatch, capsys):
+    from cs2kit import cli
+
+    monkeypatch.setattr(app_mod, "default_dest", lambda: tmp_path / "CS2Kit.app")
+    parser = cli.build_parser()
+    args = parser.parse_args(["app", "create", "--stop", "--wine-root", str(tmp_path / "wine"),
+                              "--json"])
+    assert args.func(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    dest = tmp_path / "Quit CS2Kit.app"
+    assert result["app"] == str(dest)
+    assert result["action"] == "stop"
+    import shutil
+    import subprocess
+
+    if result["kind"] == "applet":
+        body = subprocess.run([shutil.which("osadecompile"), str(dest)],
+                              capture_output=True, text=True, timeout=60).stdout
+    else:
+        body = (dest / "Contents" / "MacOS" / "cs2kit-launch").read_text()
+    assert "cs2kit stop" in body
+    assert str(sandbox.prefix) in body
+    assert "cs2kit play" not in body
+    assert "--detach" not in body
+    assert (tmp_path / "CS2Kit.app").exists() is False, "must not overwrite the play launcher"
+
+
+@pytest.mark.parametrize("form", ["absolute", "extensionless", "tilde", "relative", "symlink-parent"])
+def test_quit_app_preserves_play_launcher_for_equivalent_destinations(
+        sandbox, tmp_path, monkeypatch, capsys, form):
+    from cs2kit import cli
+
+    play_app = tmp_path / "Applications" / "CS2Kit.app"
+    play_app.mkdir(parents=True)
+    marker = play_app / "existing-play-launcher"
+    marker.write_text("keep the play app")
+    monkeypatch.setattr(app_mod, "default_dest", lambda: play_app)
+    monkeypatch.setattr(app_mod, "_compile_applet", lambda *a, **kw: None)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    alias = tmp_path / "apps-alias"
+    alias.symlink_to(play_app.parent, target_is_directory=True)
+    destination = {
+        "absolute": str(play_app),
+        "extensionless": str(play_app.with_suffix("")),
+        "tilde": "~/Applications/CS2Kit",
+        "relative": "Applications/CS2Kit",
+        "symlink-parent": str(alias / "CS2Kit.app"),
+    }[form]
+    args = cli.build_parser().parse_args([
+        "app", "create", "--stop", "--dest", destination,
+        "--wine-root", str(tmp_path / "wine"), "--json"])
+    assert args.func(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    quit_app = play_app.with_name("Quit CS2Kit.app")
+    assert result["app"] == str(quit_app)
+    assert result["action"] == "stop"
+    assert quit_app.is_dir()
+    assert marker.read_text() == "keep the play app"
+
+
+@pytest.mark.parametrize("action", ["play", "stop"])
+def test_app_creation_uses_engine_recorded_in_explicit_prefix(
+        sandbox, tmp_path, monkeypatch, capsys, action):
+    from cs2kit import bottle, cli
+
+    selected = tmp_path / "selected bottle"
+    engine_root = tmp_path / "selected engine"
+    (engine_root / "lib" / "wine").mkdir(parents=True)
+    state = bottle.state_file(selected)
+    state.parent.mkdir(parents=True)
+    state.write_text(json.dumps({"wine_root": str(engine_root)}))
+    monkeypatch.setattr(bottle, "which", lambda name: None)
+    monkeypatch.setattr(app_mod, "default_dest", lambda: tmp_path / "CS2Kit.app")
+    monkeypatch.setattr(app_mod, "_compile_applet", lambda *a, **kw: None)
+    assert bottle.wine_root() is None, "the default bottle has no engine"
+    argv = ["app", "create", "--prefix", str(selected), "--json"]
+    if action == "stop":
+        argv.append("--stop")
+    args = cli.build_parser().parse_args(argv)
+    assert args.func(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["wine_root"] == str(engine_root.resolve())
+    assert result["prefix"] == str(selected.resolve())
+    assert result["action"] == action
+    assert Path(result["app"]).is_dir()
 
 
 def test_app_points_at_the_real_game_directory(sandbox, cs2_tree, tmp_path):
@@ -318,8 +479,11 @@ def test_wine_runtime_env_sets_game_loader_and_custom_engine_use(sandbox, cs2_tr
     monkeypatch.setattr(bottle, "run", lambda cmd, **kw: Proc(0, "", ""))
 
     assert cli.main(["engine", "use", "level2-cx26-lto", "--prefix", str(sandbox.prefix), "--dxmt", str(dxmt)]) == 0
+    monkeypatch.delenv("CS2KIT_GAME_MODE", raising=False)
     runtime = bottle.wine_runtime_env(wine_root)
-    assert runtime["CS2KIT_GAME_LOADER"] == str(wine_root / "CS2KitWine.app" / "Contents" / "MacOS" / "wine")
+    assert "CS2KIT_GAME_LOADER" not in runtime
+    assert runtime["WINELOADER"] == str(wine_root / "bin" / "wine")
+    assert bottle.wine_runtime_env(wine_root, game_mode=True)["CS2KIT_GAME_LOADER"] == str(wine_root / "CS2KitWine.app" / "Contents" / "MacOS" / "wine")
 
     steam_exe = sandbox.prefix / "drive_c" / "Program Files (x86)" / "Steam" / "Steam.exe"
     steam_exe.parent.mkdir(parents=True, exist_ok=True)
@@ -329,7 +493,7 @@ def test_wine_runtime_env_sets_game_loader_and_custom_engine_use(sandbox, cs2_tr
     monkeypatch.setattr(play, "clean_stale_steam", lambda: None)
     monkeypatch.setattr(play, "_clear_wine_tcpip_domain", lambda *a: clear_calls.append(a))
     monkeypatch.setattr(play.subprocess, "Popen", lambda cmd, **kw: popen_calls.append(list(cmd)))
-    monkeypatch.setattr(play, "steam_running", lambda: True)
+    monkeypatch.setattr(play, "steam_running", lambda *a: True)
     monkeypatch.setattr(play.time, "sleep", lambda _s: None)
     monkeypatch.setattr(play.bottle, "wine_root", lambda **kwargs: wine_root)
     play._start_steam(sandbox.prefix, steam_exe, env={"WINELOADER": runtime["WINELOADER"]})

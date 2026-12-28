@@ -1,18 +1,18 @@
 """`cs2kit app create` - a double-clickable launcher, so playing needs no terminal.
 
-The CLI is the right interface for building and diagnosing a bottle, and the
-wrong interface for starting a game. This generates a small `.app` whose
-launcher script runs the same integrity-guarded path as `cs2kit launch`: verify
-the guarded binaries, start the Steam client if it is not up, then start CS2.
-It embeds no third-party code - it is a plist and a shell script.
+Generate a native applet that verifies the guarded binaries and launches CS2
+through Steam, or a separate quit applet that stops only the selected bottle.
+Both delegate to the CLI at runtime and embed no third-party code.
 """
 from __future__ import annotations
 
 import json
 import os
+import plistlib
 import shlex
 import shutil
 import stat
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, Optional
 from html import escape
@@ -27,8 +27,14 @@ set logFile to (POSIX path of (path to home folder)) & "CS2/cs2kit-app.log"
 do shell script "mkdir -p \\"$(dirname " & quoted form of logFile & ")\\""
 do shell script "cd " & quoted form of repoPath & " && CS2KIT_REPO=" & quoted form of repoPath & ¬
     " WINEPREFIX=" & quoted form of winePrefix & ¬
-    " ./bin/cs2kit play --profile " & quoted form of profileName & " --gui --detach >> " & ¬
+    " ./bin/cs2kit play --profile " & quoted form of profileName & " --gui --detach{gm_flag} >> " & ¬
     quoted form of logFile & " 2>&1"
+'''
+
+STOP_APPLESCRIPT = '''set repoPath to "{repo}"
+set winePrefix to "{prefix}"
+do shell script "cd " & quoted form of repoPath & " && CS2KIT_REPO=" & quoted form of repoPath & ¬
+    " WINEPREFIX=" & quoted form of winePrefix & " ./bin/cs2kit stop"
 '''
 
 #: Fallback for a machine without osacompile: a plain script bundle. It works,
@@ -40,11 +46,18 @@ export WINEPREFIX={prefix}
 if [ "${{CS2KIT_DEBUG_LOG:-0}}" = "1" ]; then
   LOG="$HOME/CS2/cs2kit-app.log"
   mkdir -p "$(dirname "$LOG")"
-  "$CS2KIT_REPO/bin/cs2kit" play --profile {profile} --gui --detach --debug-log >>"$LOG" 2>&1
+  "$CS2KIT_REPO/bin/cs2kit" play --profile {profile} --gui --detach{gm_flag} --debug-log >>"$LOG" 2>&1
 else
-  "$CS2KIT_REPO/bin/cs2kit" play --profile {profile} --gui --detach >/dev/null 2>&1
+  "$CS2KIT_REPO/bin/cs2kit" play --profile {profile} --gui --detach{gm_flag} >/dev/null 2>&1
 fi
 exit 0
+'''
+
+STOP_LAUNCHER = r'''#!/bin/bash
+set -euo pipefail
+export CS2KIT_REPO={repo}
+export WINEPREFIX={prefix}
+"$CS2KIT_REPO/bin/cs2kit" stop
 '''
 
 PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
@@ -60,32 +73,31 @@ PLIST = '''<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleExecutable</key><string>{exe}</string>
   <key>CFBundleIconFile</key><string>cs2kit</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
-  <key>LSApplicationCategoryType</key><string>public.app-category.action-games</string>
+  <key>LSApplicationCategoryType</key><string>{category}</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSAppSleepDisabled</key><true/>
-  <key>LSSupportsGameMode</key><true/>
-  <key>GCSupportsGameMode</key><true/>
-</dict>
+{extra_plist}</dict>
 </plist>
 '''
 
 
-def _compile_applet(dest: Path, prefix: Path, profile: str) -> Optional[str]:
+def _compile_applet(dest: Path, prefix: Path, profile: str, stop: bool = False,
+                    game_mode: bool = False) -> Optional[str]:
     """Build the launcher as an AppleScript applet.
 
     A bundle whose executable is a shell script is not reliably launchable:
     LaunchServices waits for it to register as an application and gives up with
     `-1712` (measured 2026-08-25 - `open` simply refused). An applet is a real
     application bundle, so Finder, Spotlight and `open` all behave."""
-    import subprocess
-
     osacompile = shutil.which("osacompile")
     if not osacompile:
         return None
     def literal(value) -> str:
         return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\r", "\\r").replace("\n", "\\n")
 
-    script = APPLESCRIPT.format(repo=literal(repo_root()), prefix=literal(prefix), profile=literal(profile))
+    template = STOP_APPLESCRIPT if stop else APPLESCRIPT
+    gm_flag = " --game-mode" if (game_mode and not stop) else ""
+    script = template.format(repo=literal(repo_root()), prefix=literal(prefix),
+                             profile=literal(profile), gm_flag=gm_flag)
     if dest.exists():
         shutil.rmtree(dest)
     proc = subprocess.run([osacompile, "-o", str(dest), "-e", script],
@@ -95,7 +107,8 @@ def _compile_applet(dest: Path, prefix: Path, profile: str) -> Optional[str]:
     return "applet"
 
 
-def _write_script_app(dest: Path, prefix: Path, profile: str, name: str) -> str:
+def _write_script_app(dest: Path, prefix: Path, profile: str, name: str, stop: bool = False,
+                      game_mode: bool = False) -> str:
     from cs2kit import __version__
 
     exe_name = "cs2kit-launch"
@@ -103,13 +116,36 @@ def _write_script_app(dest: Path, prefix: Path, profile: str, name: str) -> str:
     macos.mkdir(parents=True, exist_ok=True)
     (dest / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
     target = macos / exe_name
-    target.write_text(LAUNCHER.format(repo=shlex.quote(str(repo_root())),
-                                      prefix=shlex.quote(str(prefix)), profile=shlex.quote(profile)))
+    template = STOP_LAUNCHER if stop else LAUNCHER
+    gm_flag = " --game-mode" if (game_mode and not stop) else ""
+    target.write_text(template.format(repo=shlex.quote(str(repo_root())),
+                                      prefix=shlex.quote(str(prefix)),
+                                      profile=shlex.quote(profile),
+                                      gm_flag=gm_flag))
     target.chmod(target.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    category = "public.app-category.action-games" if (game_mode and not stop) else "public.app-category.utilities"
+    extra_lines: list[str] = []
+    if not stop:
+        extra_lines.append("  <key>NSAppSleepDisabled</key><true/>")
+        if game_mode:
+            extra_lines.append("  <key>LSSupportsGameMode</key><true/>")
+            extra_lines.append("  <key>GCSupportsGameMode</key><true/>")
+    extra_plist = ("\n".join(extra_lines) + "\n") if extra_lines else ""
     (dest / "Contents" / "Info.plist").write_text(PLIST.format(
-        name=escape(name), ident=escape(dest.stem.lower().replace(" ", "-")), version=__version__, exe=exe_name))
+        name=escape(name), ident=escape(dest.stem.lower().replace(" ", "-")),
+        version=__version__, exe=exe_name, category=category, extra_plist=extra_plist))
     (dest / "Contents" / "PkgInfo").write_text("APPL????")
     return "script"
+
+
+def _sign_applet(dest: Path) -> None:
+    # osacompile signs the applet; changing its plist or icon invalidates it.
+    signer = shutil.which("codesign")
+    if signer:
+        signed = subprocess.run([signer, "--force", "--sign", "-", str(dest)],
+                                capture_output=True, text=True, timeout=120)
+        if signed.returncode:
+            raise OSError(f"could not sign launcher: {signed.stderr.strip()}")
 
 
 def default_dest() -> Path:
@@ -132,13 +168,25 @@ def default_game_dir() -> Optional[Path]:
     return (install / "game" / "bin" / "win64") if install else None
 
 
+def _app_path(dest: Path) -> Path:
+    dest = Path(dest).expanduser()
+    return dest if dest.suffix == ".app" else dest.with_suffix(".app")
+
+
+def _creation_dest(dest: Path, stop: bool) -> Path:
+    dest = _app_path(dest)
+    default = _app_path(default_dest())
+    if stop and dest.resolve() == default.resolve():
+        return default.with_name("Quit CS2Kit.app")
+    return dest
+
+
 def build_app(dest: Path, wine_root: Path, prefix: Optional[Path] = None,
               game_dir: Optional[Path] = None, profile: Optional[str] = None,
-              name: str = "CS2Kit") -> Dict[str, Any]:
+              name: str = "CS2Kit", stop: bool = False,
+              game_mode: bool = False) -> Dict[str, Any]:
 
-    dest = Path(dest).expanduser()
-    if dest.suffix != ".app":
-        dest = dest.with_suffix(".app")
+    dest = _app_path(dest)
     prefix = Path(prefix or wineprefix())
     game_dir = Path(game_dir or (default_game_dir() or (prefix / "cs2-not-installed")))
 
@@ -151,19 +199,55 @@ def build_app(dest: Path, wine_root: Path, prefix: Optional[Path] = None,
     profile_name = rec.name if rec else "balanced-1080p"
     if dest.exists():
         shutil.rmtree(dest)
-    # A script bundle that `exec`s the game keeps the process inside this bundle,
-    # so the Dock shows this app's name and icon instead of a bare "wine".
-    kind = _write_script_app(dest, prefix, profile_name, name)
+    # LaunchServices requires a native executable that registers as an app.
+    # A shell bundle can hang in the Dock before its script ever runs (#26).
+    kind = (
+        _compile_applet(dest, prefix, profile_name, stop=stop, game_mode=True)
+        if game_mode
+        else _compile_applet(dest, prefix, profile_name, stop=stop)
+    )
+    if kind is None:
+        kind = (
+            _write_script_app(dest, prefix, profile_name, name, stop=stop, game_mode=True)
+            if game_mode
+            else _write_script_app(dest, prefix, profile_name, name, stop=stop)
+        )
+    else:
+        from cs2kit import __version__
+
+        info = dest / "Contents" / "Info.plist"
+        metadata = plistlib.loads(info.read_bytes())
+        metadata.update(
+            CFBundleName=name,
+            CFBundleDisplayName=name,
+            CFBundleIdentifier="org.cs2kit." + dest.stem.lower().replace(" ", "-"),
+            CFBundleVersion=__version__,
+            CFBundleShortVersionString=__version__,
+            NSHighResolutionCapable=True,
+        )
+        if not stop:
+            metadata["NSAppSleepDisabled"] = True
+            if game_mode:
+                metadata.update(
+                    LSApplicationCategoryType="public.app-category.action-games",
+                    LSSupportsGameMode=True,
+                    GCSupportsGameMode=True,
+                )
+        info.write_bytes(plistlib.dumps(metadata))
 
     icon = repo_root() / "assets" / "cs2kit.icns"
     if icon.is_file():
         (dest / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
         shutil.copy2(icon, dest / "Contents" / "Resources" / "applet.icns")
         shutil.copy2(icon, dest / "Contents" / "Resources" / "cs2kit.icns")
+    if kind == "applet":
+        _sign_applet(dest)
     # Finder caches bundles by path; touching it makes the new icon appear at once.
     os.utime(dest, None)
 
-    return {"app": str(dest), "kind": kind, "wine_root": str(wine_root),
+    return {"app": str(dest), "kind": kind, "action": "stop" if stop else "play",
+            "game_mode": bool(game_mode and not stop),
+            "wine_root": str(wine_root),
             "prefix": str(prefix), "game_dir": str(game_dir),
             "profile": (rec.name if rec else None), "launch_options": options}
 
@@ -172,20 +256,31 @@ def build_app(dest: Path, wine_root: Path, prefix: Optional[Path] = None,
 def cmd_create(args) -> int:
     from cs2kit import bottle
 
-    wine_root = Path(args.wine_root) if args.wine_root else bottle.wine_root(prefix=args.prefix)
+    prefix = Path(args.prefix or wineprefix()).expanduser().resolve()
+    wine_root = Path(args.wine_root) if args.wine_root else bottle.wine_root(prefix=prefix)
     if not wine_root:
         return emit_error("app create",
                           "cannot locate the Wine installation - pass --wine-root or run "
                           "`cs2kit engine install` first", json_mode=args.json)
     try:
-        result = build_app(Path(args.dest), wine_root, prefix=args.prefix,
-                           game_dir=args.game_dir, profile=args.profile, name=args.name)
+        stop = getattr(args, "stop", False)
+        game_mode = bool(getattr(args, "game_mode", False)) and not stop
+        dest = _creation_dest(Path(args.dest), stop)
+        name = args.name
+        if stop and name == "CS2Kit":
+            name = "Quit CS2Kit"
+        result = build_app(dest, wine_root, prefix=prefix,
+                           game_dir=args.game_dir, profile=args.profile, name=name,
+                           stop=stop, game_mode=game_mode)
     except (recipe_mod.RecipeError, OSError) as exc:
         return emit_error("app create", str(exc), json_mode=args.json)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
         return EXIT_OK
     print(f"Created {result['app']}")
+    if result["action"] == "stop":
+        print("Exit CS2 first to save settings, then double-click to stop this bottle's Steam and helpers.")
+        return EXIT_OK
     print(f"  wine     {result['wine_root']}")
     print(f"  prefix   {result['prefix']}")
     print(f"  game     {result['game_dir']}")
@@ -212,9 +307,13 @@ def register(subparsers) -> None:
     create.add_argument("--profile", default="balanced-1080p",
                         help="profile whose env and launch options to bake in")
     create.add_argument("--name", default="CS2Kit")
+    create.add_argument("--stop", action="store_true",
+                        help="create Quit CS2Kit.app to stop the selected bottle")
+    create.add_argument("--game-mode", action="store_true",
+                        help="opt into macOS Game Mode (may throttle background voice apps)")
     create.add_argument("--json", action="store_true")
     create.set_defaults(func=cmd_create)
 
     parser.set_defaults(func=cmd_create, dest=dest_default, wine_root=None, prefix=None,
                         game_dir=None, profile="balanced-1080p",
-                        name="CS2Kit", json=False)
+                        name="CS2Kit", stop=False, game_mode=False, json=False)

@@ -22,9 +22,14 @@ def stop(prefix: Optional[Path] = None, force: bool = False, log=print) -> Dict[
     if server is None or not server.is_file():
         result["detail"] = "cannot locate this bottle's wineserver; no processes were signalled"
         return result
+    dyld_path = (
+        f"{wine_root_path / 'lib64'}:{wine_root_path / 'lib'}"
+        if (wine_root_path / "lib64").is_dir()
+        else str(wine_root_path / "lib")
+    )
     env = {
         "WINEPREFIX": str(prefix),
-        "DYLD_FALLBACK_LIBRARY_PATH": str(wine_root_path / "lib"),
+        "DYLD_FALLBACK_LIBRARY_PATH": dyld_path,
         "CX_ROOT": str(wine_root_path),
     }
     # Wine selects its server by the prefix directory's device/inode. It does
