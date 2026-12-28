@@ -25,6 +25,7 @@ COMMAND_MODULES = [
     "cs2kit.engine",
     "cs2kit.bottle",
     "cs2kit.app",
+    "cs2kit.governor",
     "cs2kit.config",
     "cs2kit.verify_cmd",
     "cs2kit.launch",

@@ -3,7 +3,7 @@
 **The short version: one command, then log in.**
 
 ```bash
-git clone https://github.com/piwas-21/cs2-apple-silicon.git
+git clone https://github.com/KingOfRaccoon/cs2-apple-silicon.git
 cd cs2-apple-silicon
 ./bin/cs2kit setup
 ```
@@ -71,7 +71,7 @@ refer to [the development plan](project/development-plan.md).
 ## Step 1 - Grade your machine (5 min)
 
 ```bash
-git clone https://github.com/piwas-21/cs2-apple-silicon.git
+git clone https://github.com/KingOfRaccoon/cs2-apple-silicon.git
 cd cs2-apple-silicon
 bash scripts/preflight.sh
 ```

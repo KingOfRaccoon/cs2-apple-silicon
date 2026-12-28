@@ -1,10 +1,11 @@
 
 # CS2 on Apple Silicon
 
-[![ci](https://github.com/piwas-21/cs2-apple-silicon/actions/workflows/ci.yml/badge.svg)](https://github.com/piwas-21/cs2-apple-silicon/actions/workflows/ci.yml)
+[![ci](https://github.com/KingOfRaccoon/cs2-apple-silicon/actions/workflows/ci.yml/badge.svg?branch=custom)](https://github.com/KingOfRaccoon/cs2-apple-silicon/actions/workflows/ci.yml)
 [![licence: GPL-3.0](https://img.shields.io/badge/licence-GPL--3.0-blue.svg)](LICENSE)
 
 **Play Counter-Strike 2 on an Apple Silicon Mac.** Free software only. One command to install.
+Fork of [piwas-21/cs2-apple-silicon](https://github.com/piwas-21/cs2-apple-silicon) with Apple Silicon performance tuning, native process/audio governor, and Steam launcher automation.
 
 CS2 has no macOS build, so this runs the Windows version in a Wine bottle with DXMT translating
 Direct3D 11 to Metal — and `cs2kit` sets the whole thing up for you.
@@ -12,7 +13,7 @@ Direct3D 11 to Metal — and `cs2kit` sets the whole thing up for you.
 ## Install
 
 ```bash
-git clone https://github.com/piwas-21/cs2-apple-silicon.git
+git clone https://github.com/KingOfRaccoon/cs2-apple-silicon.git
 cd cs2-apple-silicon
 ./bin/cs2kit setup
 ```
@@ -40,6 +41,17 @@ To quit everything cleanly (Wine's menu bar only closes a window — Steam puts 
 ```bash
 ./bin/cs2kit stop
 ```
+
+## Fork additions
+
+* **Performance profiles:** `ultimate-1080p` (1080p 144 Hz TBDR zero-spill + persistent DXMT shader cache) and `ultimate-metalfx` (720p -> 1080p hardware MetalFX Spatial Upscaling) via `./bin/cs2kit config apply ultimate-1080p --video`.
+* **Native governor (`scripts/cs2_governor.c`):** pins `cs2.exe`/critical Wine threads to P-cores and prevents Bluetooth HFP mic-hijack from degrading stereo A2DP audio:
+  ```bash
+  ./bin/cs2kit governor install --start
+  ```
+* **Local CrossOver 26+ FOSS Wine 11.0 engine:** `./bin/cs2kit engine install crossover-26` stages pure-LGPL Wine 11.0 from an existing CrossOver 26+ install (excluding proprietary modules).
+* **Launcher & Steam automation:** auto-detects Steam autologin for `-silent` startup, tunes `localconfig.vdf` (overlay off, low-perf/low-bandwidth library), supports optional macOS Game Mode (`--game-mode`), and creates `Quit CS2Kit.app` (`./bin/cs2kit app create --stop`).
+* **Display & launch recovery:** see [docs/reference/macos-launch-recovery.md](docs/reference/macos-launch-recovery.md).
 
 ## When something breaks
 

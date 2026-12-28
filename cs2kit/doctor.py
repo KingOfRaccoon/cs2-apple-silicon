@@ -274,7 +274,7 @@ def _environment_checks(snap: Dict[str, Any]) -> List[Check]:
     gov_override = _os.environ.get("CS2KIT_GOVERNOR")
     state_override = _os.environ.get("CS2KIT_HOME")
     if gov_override is not None:
-        gov_path = Path(gov_override) if gov_override else None
+        gov_path = Path(gov_override).expanduser() if gov_override else None
     elif state_override and Path(state_override).resolve() != (Path.home() / ".cs2kit").resolve():
         gov_path = None
     else:
@@ -293,7 +293,8 @@ def _environment_checks(snap: Dict[str, Any]) -> List[Check]:
                 "cs2kit play starts it automatically, or launch it directly",
             ))
     else:
-        out.append(Check("governor", "cs2_governor daemon", SKIP, "not installed (optional)"))
+        out.append(Check("governor", "cs2_governor daemon", SKIP, "not installed (optional)",
+                         "cs2kit governor install"))
 
     cache_dir_raw: Optional[str] = None
     active_file = config.active_path()

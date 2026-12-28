@@ -452,7 +452,7 @@ def _cmd_play_with_prefix(args, prefix: Path, debug_log: bool) -> int:
 def governor_bin() -> Optional[Path]:
     override = os.environ.get("CS2KIT_GOVERNOR")
     if override is not None:
-        return Path(override) if override else None
+        return Path(override).expanduser() if override else None
     candidate = Path.home() / ".local" / "bin" / "cs2_governor"
     return candidate if (candidate.is_file() and os.access(candidate, os.X_OK)) else None
 

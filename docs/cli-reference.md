@@ -54,6 +54,7 @@ take the CLI down - which matters when the CLI is what you are using to diagnose
 |---|---|---|
 | [`doctor`](#cs2kit-doctor) | T-024 | Grade the machine, the toolchain, the bottle and the game |
 | [`engine`](#cs2kit-engine) | T-004 | List, install and switch Wine engines cleanly |
+| [`governor`](#cs2kit-governor) | fork | Compile, install, inspect and stop native `cs2_governor` |
 | [`env`](#cs2kit-env) | T-005 | Print or freeze the environment snapshot |
 | [`bottle`](#cs2kit-bottle) | T-006 / T-025 | Create, diff and repair the Wine prefix from the recipe |
 | [`config`](#cs2kit-config) | T-027 | List, show, apply and diff situational profiles |
@@ -480,6 +481,22 @@ for that environment, so a drill run before any benchmark honestly reports `?`.
 
 **Exit:** `0`; `5` from `check --exit-on-change` when the buildid changed; `3` from `record` when there is no
 buildid to record.
+
+---
+
+## `cs2kit governor`
+
+```
+cs2kit governor status  [--dest PATH] [--json]
+cs2kit governor install [--source PATH] [--dest PATH] [--start] [--json]
+cs2kit governor stop    [--json]
+```
+
+Builds and manages the optional native macOS `cs2_governor` daemon from `scripts/cs2_governor.c` using `clang`
+(CoreAudio + CoreFoundation frameworks). Installs atomically into `~/.local/bin/cs2_governor` (or `CS2KIT_GOVERNOR`)
+so `cs2kit play` and `cs2kit doctor` pick it up automatically.
+
+**Exit:** `0` on success; `1` if the source file or `clang` is missing or compilation fails.
 
 ---
 

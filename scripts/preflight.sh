@@ -36,8 +36,17 @@ case "$CHIP" in *Air*) chk WARN "Chassis" "fanless - expect 30-40 FPS sustained"
 if [ "$ROSETTA" = yes ]; then chk PASS "Rosetta 2" "active"
 else chk FAIL "Rosetta 2" "not installed - softwareupdate --install-rosetta"; fi
 say ""; say "-- macOS --"
-if [ "$OSMAJ" -ge 27 ] 2>/dev/null; then chk FAIL "Rosetta horizon" "macOS $OSMAJ >= 27 - general-purpose Rosetta is retired (risk R-1)"
-else chk PASS "Rosetta horizon" "macOS $OSMAJ - supported through macOS 27"; fi
+if [ "$OSMAJ" -ge 28 ] 2>/dev/null; then
+  chk FAIL "Rosetta horizon" "macOS $OSMAJ >= 28 - general-purpose Rosetta is retired (risk R-1)"
+elif [ "$OSMAJ" -eq 27 ] 2>/dev/null; then
+  if [ "$ROSETTA" = yes ]; then
+    chk WARN "Rosetta horizon" "macOS $OSMAJ is the last release with general-purpose Rosetta (risk R-1)"
+  else
+    chk FAIL "Rosetta horizon" "macOS $OSMAJ without active Rosetta 2 (risk R-1)"
+  fi
+else
+  chk PASS "Rosetta horizon" "macOS $OSMAJ - supported through macOS 27"
+fi
 say ""; say "-- disk (reuse route needs ~85 GiB free; clean route ~150 GiB) --"
 if   [ "$FREEGB" -ge 85 ]; then chk PASS "Free space" "${FREEGB} GiB - enough for the T-008 reuse route"
 elif [ "$FREEGB" -ge 75 ]; then chk WARN "Free space" "${FREEGB} GiB - tight; uninstall the macOS CS2 copy if T-008 reuse fails"
@@ -55,7 +64,7 @@ if command -v wine >/dev/null 2>&1; then
   WV=$(wine --version 2>/dev/null); HOST="$WV"
   case "$WV" in wine-1[1-9]*|wine-[2-9][0-9]*) chk PASS "Wine" "$WV";; *) chk WARN "Wine" "$WV - plan targets Wine 11.x";; esac
 else
-  chk WARN "Wine" "not installed - T-004: brew install --cask gcenx/wine/wine-crossover"
+  chk WARN "Wine" "not installed - T-004: ./bin/cs2kit engine install"
 fi
 if [ -n "${WINEPREFIX:-}" ] && [ -d "${WINEPREFIX:-/nonexistent}" ]; then
   if ls "$WINEPREFIX"/drive_c/windows/system32/d3d11.dll >/dev/null 2>&1; then chk PASS "Bottle" "$WINEPREFIX"
